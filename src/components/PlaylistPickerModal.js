@@ -6,9 +6,12 @@ import {
   TouchableOpacity,
   FlatList,
   TextInput,
+  Platform,
   StyleSheet,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+
+const IS_WEB = Platform.OS === 'web';
 
 export default function PlaylistPickerModal({
   visible,
@@ -28,13 +31,13 @@ export default function PlaylistPickerModal({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <View style={styles.sheet}>
+    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
+      <TouchableOpacity style={styles.backdrop} activeOpacity={1} onPress={onClose}>
+        <TouchableOpacity style={styles.sheet} activeOpacity={1} onPress={() => {}}>
           <View style={styles.header}>
             <Text style={styles.title}>플레이리스트에 담기</Text>
             <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
-              <Ionicons name="close" size={24} color="#8E8E93" />
+              <Ionicons name="close" size={22} color="#8E8E93" />
             </TouchableOpacity>
           </View>
 
@@ -75,7 +78,7 @@ export default function PlaylistPickerModal({
                     onPress={() => onToggleTrackInPlaylist(item.id, track)}
                   >
                     <Ionicons
-                      name={included ? 'checkbox' : 'square-outline'}
+                      name={included ? 'checkmark-circle' : 'ellipse-outline'}
                       size={22}
                       color={included ? '#FF2D55' : '#8E8E93'}
                     />
@@ -90,8 +93,8 @@ export default function PlaylistPickerModal({
               }}
             />
           )}
-        </View>
-      </View>
+        </TouchableOpacity>
+      </TouchableOpacity>
     </Modal>
   );
 }
@@ -99,23 +102,27 @@ export default function PlaylistPickerModal({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
-    justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    justifyContent: IS_WEB ? 'center' : 'flex-end',
+    alignItems: 'center',
   },
   sheet: {
+    width: '100%',
+    maxWidth: IS_WEB ? 400 : undefined,
     backgroundColor: '#1C1C1E',
+    borderRadius: IS_WEB ? 20 : 0,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
     paddingHorizontal: 20,
-    paddingTop: 16,
-    paddingBottom: 34,
+    paddingTop: 18,
+    paddingBottom: 28,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
-  title: { color: '#FFF', fontSize: 18, fontWeight: '700' },
+  title: { color: '#FFF', fontSize: 17, fontWeight: '700' },
   closeBtn: { padding: 4 },
   trackSubtitle: { color: '#8E8E93', fontSize: 13, marginTop: 4, marginBottom: 14 },
   createRow: { flexDirection: 'row', gap: 8, marginBottom: 14 },
@@ -139,7 +146,7 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
+    paddingVertical: 11,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: '#2C2C2E',
   },

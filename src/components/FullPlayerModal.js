@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Modal,
   View,
@@ -7,16 +7,21 @@ import {
   TouchableOpacity,
   FlatList,
   ActivityIndicator,
+  Animated,
+  Platform,
   StyleSheet,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import SeekBar from './SeekBar';
+
+const IS_WEB = Platform.OS === 'web';
 
 const SLEEP_OPTIONS = [
-  { label: '타이머 끄기', mode: 'off', minutes: 0 },
-  { label: '현재 곡 끝까지', mode: 'endOfTrack', minutes: 0 },
-  { label: '15분 뒤 종료', mode: 'timer', minutes: 15 },
-  { label: '30분 뒤 종료', mode: 'timer', minutes: 30 },
-  { label: '60분 뒤 종료', mode: 'timer', minutes: 60 },
+  { label: '타이머 끄기', mode: 'off', minutes: 0, icon: 'close-circle-outline' },
+  { label: '현재 곡 끝까지', mode: 'endOfTrack', minutes: 0, icon: 'musical-note-outline' },
+  { label: '15분 뒤 종료', mode: 'timer', minutes: 15, icon: 'moon-outline' },
+  { label: '30분 뒤 종료', mode: 'timer', minutes: 30, icon: 'moon-outline' },
+  { label: '60분 뒤 종료', mode: 'timer', minutes: 60, icon: 'moon-outline' },
 ];
 
 export default function FullPlayerModal({
@@ -47,314 +52,489 @@ export default function FullPlayerModal({
   onSetSleepTimer,
   onReloadEngine,
 }) {
-  const [progressBarWidth, setProgressBarWidth] = useState(1);
   const [subView, setSubView] = useState('player'); // 'player' | 'queue' | 'sleep'
+  const artScale = useRef(new Animated.Value(isPlaying ? 1 : 0.9)).current;
 
-  const formatTime = (seconds) => {
-    const totalSec = Math.floor(seconds || 0);
-    const min = Math.floor(totalSec / 60);
-    const sec = totalSec % 60;
-    return `${min}:${sec < 10 ? '0' : ''}${sec}`;
-  };
+  useEffect(() => {
+    Animated.spring(artScale, {
+      toValue: isPlaying ? 1 : 0.9,
+      friction: 7,
+      tension: 90,
+      useNativeDriver: !IS_WEB,
+    }).start();
+  }, [isPlaying, artScale]);
 
-  const progressRatio = Math.min(Math.max(positionSec / Math.max(durationSec, 1), 0), 1);
+  useEffect(() => {
+    if (!visible) setSubView('player');
+  }, [visible]);
 
-  const handleBarPress = (evt) => {
-    if (!durationSec) return;
-    const ratio = Math.min(Math.max(evt.nativeEvent.locationX / progressBarWidth, 0), 1);
-    onSeek(ratio * durationSec);
-  };
-
-  const repeatLabel =
-    repeatMode === 'one' ? '1' : repeatMode === 'all' ? 'ALL' : null;
+  const repeatBadge = repeatMode === 'one' ? '1' : repeatMode === 'all' ? 'ALL' : null;
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={styles.container}>
-        <View style={styles.topBar}>
-          <TouchableOpacity
-            style={styles.topIconBtn}
-            onPress={() => setSubView(subView === 'player' ? 'queue' : 'player')}
-          >
-            <Ionicons
-              name={subView === 'queue' ? 'musical-note' : 'list'}
-              size={24}
-              color={subView === 'queue' ? '#FF2D55' : '#D1D1D6'}
+    <Modal
+      visible={visible}
+      animationType={IS_WEB ? 'fade' : 'slide'}
+      transparent={IS_WEB}
+      presentationStyle={IS_WEB ? undefined : 'pageSheet'}
+      onRequestClose={onClose}
+    >
+      <View style={styles.modalBackdrop}>
+        <View style={styles.card}>
+          {/* Apple Music 스타일 블러 아트워크 앰비언트 배경 */}
+          {currentTrack?.thumbnailURL && (
+            <Image
+              source={{ uri: currentTrack.thumbnailURL }}
+              style={styles.ambientBg}
+              blurRadius={IS_WEB ? 36 : 55}
             />
-          </TouchableOpacity>
+          )}
+          <View style={styles.ambientScrim} />
 
-          <View style={styles.statusPill}>
-            <View style={[styles.statusDot, { backgroundColor: isAdPlaying ? '#FF9F0A' : '#30D158' }]} />
-            <Text style={styles.statusText}>
-              {isAdPlaying ? '광고 스킵 중' : sleepTimerLabel ? `취침 ${sleepTimerLabel}` : '저데이터 백그라운드'}
-            </Text>
+          {/* 상단 핸들 / 닫기 바 */}
+          <View style={styles.topBar}>
+            <TouchableOpacity style={styles.topBtn} onPress={onClose}>
+              <Ionicons name="chevron-down" size={26} color="rgba(255,255,255,0.85)" />
+            </TouchableOpacity>
+
+            <View style={styles.topCenter}>
+              {isAdPlaying ? (
+                <Text style={styles.topStatusWarn}>광고 스킵 중</Text>
+              ) : sleepTimerLabel ? (
+                <Text style={styles.topStatusAccent}>취침 {sleepTimerLabel}</Text>
+              ) : (
+                <View style={styles.grabber} />
+              )}
+            </View>
+
+            <TouchableOpacity style={styles.topBtn} onPress={onReloadEngine}>
+              <Ionicons name="refresh" size={20} color="rgba(255,255,255,0.65)" />
+            </TouchableOpacity>
           </View>
 
-          <TouchableOpacity style={styles.topIconBtn} onPress={onClose}>
-            <Ionicons name="chevron-down" size={28} color="#8E8E93" />
-          </TouchableOpacity>
-        </View>
-
-        {!currentTrack ? null : subView === 'queue' ? (
-          <View style={styles.subContainer}>
-            <Text style={styles.subTitle}>재생 대기열 ({queue.length}곡)</Text>
-            <FlatList
-              data={queue}
-              keyExtractor={(item, idx) => `${item.videoID}_${idx}`}
-              renderItem={({ item, index }) => {
-                const active = index === currentIndex;
-                return (
-                  <TouchableOpacity
-                    style={[styles.queueRow, active && styles.queueRowActive]}
-                    onPress={() => onSelectQueueIndex(index)}
-                  >
-                    <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
-                    <View style={styles.queueInfo}>
-                      <Text
-                        style={[styles.queueTitle, active && { color: '#FF2D55' }]}
-                        numberOfLines={1}
-                      >
-                        {item.title}
-                      </Text>
-                      <Text style={styles.queueArtist} numberOfLines={1}>
-                        {item.artist} • {item.durationText}
-                      </Text>
-                    </View>
-                    {!active && (
-                      <TouchableOpacity
-                        style={styles.removeBtn}
-                        onPress={() => onRemoveQueueIndex(index)}
-                      >
-                        <Ionicons name="close" size={18} color="#8E8E93" />
-                      </TouchableOpacity>
-                    )}
-                  </TouchableOpacity>
-                );
-              }}
-            />
-          </View>
-        ) : subView === 'sleep' ? (
-          <View style={styles.subContainer}>
-            <Text style={styles.subTitle}>취침 타이머 설정</Text>
-            {SLEEP_OPTIONS.map((opt) => (
-              <TouchableOpacity
-                key={opt.label}
-                style={styles.sleepRow}
-                onPress={() => {
-                  onSetSleepTimer(opt.mode, opt.minutes);
-                  setSubView('player');
+          {!currentTrack ? null : subView === 'queue' ? (
+            /* 대기열 뷰 */
+            <View style={styles.subContainer}>
+              <View style={styles.subHeader}>
+                <Text style={styles.subTitle}>재생 대기열 · {queue.length}곡</Text>
+                <TouchableOpacity onPress={() => setSubView('player')}>
+                  <Text style={styles.doneText}>완료</Text>
+                </TouchableOpacity>
+              </View>
+              <FlatList
+                data={queue}
+                keyExtractor={(item, idx) => `${item.videoID}_${idx}`}
+                showsVerticalScrollIndicator={false}
+                renderItem={({ item, index }) => {
+                  const active = index === currentIndex;
+                  return (
+                    <TouchableOpacity
+                      style={[styles.queueRow, active && styles.queueRowActive]}
+                      onPress={() => onSelectQueueIndex(index)}
+                    >
+                      <View style={styles.queueThumbFrame}>
+                        <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
+                      </View>
+                      <View style={styles.queueInfo}>
+                        <Text
+                          style={[styles.queueTitle, active && styles.queueTitleActive]}
+                          numberOfLines={1}
+                        >
+                          {item.title}
+                        </Text>
+                        <Text style={styles.queueArtist} numberOfLines={1}>
+                          {item.artist} · {item.durationText}
+                        </Text>
+                      </View>
+                      {!active && (
+                        <TouchableOpacity
+                          style={styles.removeBtn}
+                          onPress={() => onRemoveQueueIndex(index)}
+                        >
+                          <Ionicons name="close" size={18} color="#8E8E93" />
+                        </TouchableOpacity>
+                      )}
+                    </TouchableOpacity>
+                  );
                 }}
-              >
-                <Ionicons name="moon-outline" size={20} color="#FF2D55" />
-                <Text style={styles.sleepText}>{opt.label}</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-        ) : (
-          <View style={styles.playerBody}>
-            <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.artwork} />
-
-            <View style={styles.titleRow}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.trackTitle} numberOfLines={2}>
-                  {currentTrack.title}
-                </Text>
-                <Text style={styles.trackArtist} numberOfLines={1}>
-                  {currentTrack.artist}
-                </Text>
-              </View>
-              <TouchableOpacity
-                style={styles.actionIcon}
-                onPress={() => onOpenPlaylistPicker(currentTrack)}
-              >
-                <Ionicons name="add-circle-outline" size={26} color="#D1D1D6" />
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.actionIcon}
-                onPress={() => onToggleSave(currentTrack)}
-              >
-                <Ionicons
-                  name={isSaved ? 'heart' : 'heart-outline'}
-                  size={26}
-                  color={isSaved ? '#FF2D55' : '#D1D1D6'}
-                />
-              </TouchableOpacity>
+              />
             </View>
+          ) : subView === 'sleep' ? (
+            /* 취침 타이머 뷰 */
+            <View style={styles.subContainer}>
+              <View style={styles.subHeader}>
+                <Text style={styles.subTitle}>취침 타이머</Text>
+                <TouchableOpacity onPress={() => setSubView('player')}>
+                  <Text style={styles.doneText}>닫기</Text>
+                </TouchableOpacity>
+              </View>
+              {SLEEP_OPTIONS.map((opt) => (
+                <TouchableOpacity
+                  key={opt.label}
+                  style={styles.sleepRow}
+                  onPress={() => {
+                    onSetSleepTimer(opt.mode, opt.minutes);
+                    setSubView('player');
+                  }}
+                >
+                  <Ionicons name={opt.icon} size={20} color="#FF2D55" />
+                  <Text style={styles.sleepText}>{opt.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          ) : (
+            /* 메인 플레이어 뷰 */
+            <View style={styles.playerBody}>
+              <View style={styles.artStage}>
+                <Animated.View style={[styles.artworkShadow, { transform: [{ scale: artScale }] }]}>
+                  <View style={styles.artworkFrame}>
+                    <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.artworkImage} />
+                  </View>
+                </Animated.View>
+              </View>
 
-            <View style={styles.seekSection}>
-              <TouchableOpacity
-                activeOpacity={1}
-                style={styles.seekHitArea}
-                onLayout={(e) => setProgressBarWidth(e.nativeEvent.layout.width)}
-                onPress={handleBarPress}
-              >
-                <View style={styles.seekBg}>
-                  <View style={[styles.seekFill, { width: `${progressRatio * 100}%` }]} />
+              <View style={styles.metaRow}>
+                <View style={{ flex: 1, marginRight: 10 }}>
+                  <Text style={styles.trackTitle} numberOfLines={1}>
+                    {currentTrack.title}
+                  </Text>
+                  <Text style={styles.trackArtist} numberOfLines={1}>
+                    {currentTrack.artist}
+                  </Text>
                 </View>
-              </TouchableOpacity>
-              <View style={styles.timeRow}>
-                <Text style={styles.timeText}>{formatTime(positionSec)}</Text>
-                <Text style={styles.timeText}>{formatTime(durationSec)}</Text>
+
+                <TouchableOpacity
+                  style={styles.metaIconBtn}
+                  onPress={() => onOpenPlaylistPicker(currentTrack)}
+                >
+                  <Ionicons name="add-circle-outline" size={25} color="rgba(255,255,255,0.8)" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.metaIconBtn}
+                  onPress={() => onToggleSave(currentTrack)}
+                >
+                  <Ionicons
+                    name={isSaved ? 'heart' : 'heart-outline'}
+                    size={24}
+                    color={isSaved ? '#FF2D55' : 'rgba(255,255,255,0.8)'}
+                  />
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.seekWrap}>
+                <SeekBar
+                  positionSec={positionSec}
+                  durationSec={durationSec}
+                  onSeek={onSeek}
+                />
+              </View>
+
+              <View style={styles.controlsRow}>
+                <TouchableOpacity onPress={onToggleShuffle} style={styles.sideCtrl}>
+                  <Ionicons
+                    name="shuffle"
+                    size={22}
+                    color={isShuffle ? '#FF2D55' : 'rgba(255,255,255,0.55)'}
+                  />
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={onPlayPrev} style={styles.skipBtn}>
+                  <Ionicons name="play-skip-back" size={32} color="#FFFFFF" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={onTogglePlayPause}
+                  activeOpacity={0.85}
+                  style={styles.playButton}
+                >
+                  {isLoadingAudio ? (
+                    <ActivityIndicator size="small" color="#000000" />
+                  ) : (
+                    <Ionicons
+                      name={isPlaying ? 'pause' : 'play'}
+                      size={34}
+                      color="#000000"
+                      style={!isPlaying && { marginLeft: 3 }}
+                    />
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={onPlayNext} style={styles.skipBtn}>
+                  <Ionicons name="play-skip-forward" size={32} color="#FFFFFF" />
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={onCycleRepeat} style={styles.sideCtrl}>
+                  <Ionicons
+                    name="repeat"
+                    size={22}
+                    color={repeatMode !== 'off' ? '#FF2D55' : 'rgba(255,255,255,0.55)'}
+                  />
+                  {repeatBadge && <Text style={styles.repeatBadge}>{repeatBadge}</Text>}
+                </TouchableOpacity>
+              </View>
+
+              {/* 하단 미니멀 액션 바 */}
+              <View style={styles.bottomActions}>
+                <TouchableOpacity
+                  style={styles.bottomBtn}
+                  onPress={() => setSubView('sleep')}
+                >
+                  <Ionicons
+                    name="moon-outline"
+                    size={18}
+                    color={sleepTimerLabel ? '#FF2D55' : 'rgba(255,255,255,0.65)'}
+                  />
+                  <Text style={[styles.bottomBtnText, sleepTimerLabel && { color: '#FF2D55' }]}>
+                    {sleepTimerLabel || '취침 타이머'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.bottomBtn}
+                  onPress={() => setSubView('queue')}
+                >
+                  <Ionicons name="list" size={19} color="rgba(255,255,255,0.65)" />
+                  <Text style={styles.bottomBtnText}>대기열 ({queue.length})</Text>
+                </TouchableOpacity>
               </View>
             </View>
-
-            <View style={styles.mainControls}>
-              <TouchableOpacity onPress={onToggleShuffle} style={styles.sideCtrl}>
-                <Ionicons
-                  name="shuffle"
-                  size={22}
-                  color={isShuffle ? '#FF2D55' : '#8E8E93'}
-                />
-              </TouchableOpacity>
-
-              <TouchableOpacity onPress={onPlayPrev}>
-                <Ionicons name="play-skip-back" size={34} color="#FFF" />
-              </TouchableOpacity>
-
-              <TouchableOpacity onPress={onTogglePlayPause} style={styles.playPauseWrap}>
-                {isLoadingAudio ? (
-                  <ActivityIndicator size="large" color="#FF2D55" />
-                ) : (
-                  <Ionicons
-                    name={isPlaying ? 'pause-circle' : 'play-circle'}
-                    size={76}
-                    color="#FFF"
-                  />
-                )}
-              </TouchableOpacity>
-
-              <TouchableOpacity onPress={onPlayNext}>
-                <Ionicons name="play-skip-forward" size={34} color="#FFF" />
-              </TouchableOpacity>
-
-              <TouchableOpacity onPress={onCycleRepeat} style={styles.sideCtrl}>
-                <Ionicons
-                  name="repeat"
-                  size={22}
-                  color={repeatMode !== 'off' ? '#FF2D55' : '#8E8E93'}
-                />
-                {repeatLabel && <Text style={styles.repeatBadge}>{repeatLabel}</Text>}
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.utilityBar}>
-              <TouchableOpacity
-                style={styles.utilBtn}
-                onPress={() => setSubView('sleep')}
-              >
-                <Ionicons
-                  name="moon-outline"
-                  size={18}
-                  color={sleepTimerLabel ? '#FF2D55' : '#8E8E93'}
-                />
-                <Text style={[styles.utilText, sleepTimerLabel && { color: '#FF2D55' }]}>
-                  {sleepTimerLabel || '취침 타이머'}
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity style={styles.utilBtn} onPress={onReloadEngine}>
-                <Ionicons name="refresh" size={18} color="#8E8E93" />
-                <Text style={styles.utilText}>오디오 재연결</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.utilBtn}
-                onPress={() => setSubView('queue')}
-              >
-                <Ionicons name="list" size={18} color="#8E8E93" />
-                <Text style={styles.utilText}>대기열</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        )}
+          )}
+        </View>
       </View>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#121212', paddingHorizontal: 20, paddingTop: 14 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: IS_WEB ? 'rgba(0, 0, 0, 0.84)' : '#0B0B0D',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  card: {
+    flex: 1,
+    width: '100%',
+    maxWidth: IS_WEB ? 430 : undefined,
+    maxHeight: IS_WEB ? 860 : undefined,
+    borderRadius: IS_WEB ? 24 : 0,
+    overflow: 'hidden',
+    backgroundColor: '#121214',
+    paddingHorizontal: 24,
+    paddingTop: Platform.OS === 'ios' ? 16 : 14,
+    paddingBottom: Platform.OS === 'ios' ? 28 : 20,
+    borderWidth: IS_WEB ? 1 : 0,
+    borderColor: 'rgba(255, 255, 255, 0.08)',
+  },
+  ambientBg: {
+    ...StyleSheet.absoluteFillObject,
+    opacity: 0.45,
+    transform: [{ scale: 1.5 }],
+  },
+  ambientScrim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(12, 12, 15, 0.72)',
+  },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 8,
+    height: 40,
   },
-  topIconBtn: { padding: 6 },
-  statusPill: {
-    flexDirection: 'row',
+  topBtn: {
+    width: 36,
+    height: 36,
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 12,
+    justifyContent: 'center',
+  },
+  topCenter: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  grabber: {
+    width: 36,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.25)',
+  },
+  topStatusWarn: { color: '#FF9F0A', fontSize: 12, fontWeight: '700' },
+  topStatusAccent: { color: '#FF2D55', fontSize: 12, fontWeight: '700' },
+  playerBody: {
+    flex: 1,
+    justifyContent: 'space-between',
+  },
+  artStage: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 16,
+  },
+  artworkShadow: {
+    shadowColor: '#000',
+    shadowOpacity: 0.55,
+    shadowRadius: 24,
+    shadowOffset: { width: 0, height: 14 },
+    elevation: 16,
+  },
+  artworkFrame: {
+    width: 290,
+    height: 290,
+    borderRadius: 16,
+    overflow: 'hidden',
     backgroundColor: '#1C1C1E',
   },
-  statusDot: { width: 7, height: 7, borderRadius: 4 },
-  statusText: { color: '#D1D1D6', fontSize: 12, fontWeight: '600' },
-  playerBody: { flex: 1, alignItems: 'center' },
-  artwork: { width: 270, height: 270, borderRadius: 20, marginTop: 18, backgroundColor: '#1C1C1E' },
-  titleRow: {
+  artworkImage: {
+    width: '100%',
+    height: '100%',
+    resizeMode: 'cover',
+    transform: [{ scale: 1.36 }],
+  },
+  metaRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    width: '100%',
-    marginTop: 26,
+    marginBottom: 18,
   },
-  trackTitle: { color: '#FFF', fontSize: 20, fontWeight: '700' },
-  trackArtist: { color: '#8E8E93', fontSize: 15, marginTop: 4 },
-  actionIcon: { padding: 6, marginLeft: 4 },
-  seekSection: { width: '100%', marginTop: 22 },
-  seekHitArea: { paddingVertical: 10 },
-  seekBg: { height: 5, backgroundColor: '#3A3A3C', borderRadius: 3, overflow: 'hidden' },
-  seekFill: { height: 5, backgroundColor: '#FF2D55' },
-  timeRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 4 },
-  timeText: { color: '#8E8E93', fontSize: 12 },
-  mainControls: {
+  trackTitle: {
+    color: '#FFFFFF',
+    fontSize: 21,
+    fontWeight: '700',
+    letterSpacing: -0.4,
+  },
+  trackArtist: {
+    color: 'rgba(255, 255, 255, 0.65)',
+    fontSize: 15,
+    marginTop: 4,
+  },
+  metaIconBtn: {
+    padding: 6,
+    marginLeft: 2,
+  },
+  seekWrap: {
+    marginBottom: 20,
+  },
+  controlsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    width: '100%',
-    marginTop: 24,
-    paddingHorizontal: 6,
+    marginBottom: 24,
+    paddingHorizontal: 4,
   },
-  sideCtrl: { width: 36, alignItems: 'center', justifyContent: 'center' },
-  repeatBadge: { color: '#FF2D55', fontSize: 9, fontWeight: '800', marginTop: -2 },
-  playPauseWrap: { width: 80, height: 80, alignItems: 'center', justifyContent: 'center' },
-  utilityBar: {
+  sideCtrl: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  repeatBadge: {
+    color: '#FF2D55',
+    fontSize: 9,
+    fontWeight: '800',
+    marginTop: -2,
+  },
+  skipBtn: {
+    padding: 8,
+  },
+  playButton: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bottomActions: {
     flexDirection: 'row',
     justifyContent: 'space-around',
-    width: '100%',
-    marginTop: 28,
-    paddingVertical: 12,
+    paddingTop: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#2C2C2E',
+    borderTopColor: 'rgba(255, 255, 255, 0.12)',
   },
-  utilBtn: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 6 },
-  utilText: { color: '#8E8E93', fontSize: 13, fontWeight: '600' },
-  subContainer: { flex: 1, marginTop: 10 },
-  subTitle: { color: '#FFF', fontSize: 18, fontWeight: '700', marginBottom: 12 },
+  bottomBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 14,
+  },
+  bottomBtnText: {
+    color: 'rgba(255, 255, 255, 0.72)',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  subContainer: {
+    flex: 1,
+    marginTop: 12,
+  },
+  subHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  subTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  doneText: {
+    color: '#FF2D55',
+    fontSize: 15,
+    fontWeight: '600',
+  },
   queueRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
+    paddingVertical: 9,
     paddingHorizontal: 8,
     borderRadius: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#2C2C2E',
   },
-  queueRowActive: { backgroundColor: 'rgba(255,45,85,0.1)' },
-  queueThumb: { width: 44, height: 44, borderRadius: 6 },
-  queueInfo: { flex: 1, marginLeft: 10 },
-  queueTitle: { color: '#FFF', fontSize: 14, fontWeight: '600' },
-  queueArtist: { color: '#8E8E93', fontSize: 12, marginTop: 2 },
-  removeBtn: { padding: 8 },
+  queueRowActive: {
+    backgroundColor: 'rgba(255, 45, 85, 0.14)',
+  },
+  queueThumbFrame: {
+    width: 44,
+    height: 44,
+    borderRadius: 6,
+    overflow: 'hidden',
+    backgroundColor: '#1C1C1E',
+  },
+  queueThumb: {
+    width: '100%',
+    height: '100%',
+    resizeMode: 'cover',
+    transform: [{ scale: 1.36 }],
+  },
+  queueInfo: {
+    flex: 1,
+    marginLeft: 12,
+  },
+  queueTitle: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  queueTitleActive: {
+    color: '#FF2D55',
+  },
+  queueArtist: {
+    color: 'rgba(255, 255, 255, 0.55)',
+    fontSize: 12,
+    marginTop: 2,
+  },
+  removeBtn: {
+    padding: 8,
+  },
   sleepRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
     paddingVertical: 16,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#2C2C2E',
+    borderBottomColor: 'rgba(255, 255, 255, 0.1)',
   },
-  sleepText: { color: '#FFF', fontSize: 16, fontWeight: '500' },
+  sleepText: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: '500',
+  },
 });
