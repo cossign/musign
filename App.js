@@ -14,7 +14,6 @@ import {
   AppState,
   Keyboard,
 } from 'react-native';
-import { WebView } from 'react-native-webview';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { Ionicons } from '@expo/vector-icons';
 import { searchTracks, getSearchSuggestions } from './src/services/youtubeService';
@@ -36,6 +35,8 @@ import { YOUTUBE_DOM_CONTROLLER, toSafeJsLiteral } from './src/engine/youtubeInj
 import FullPlayerModal from './src/components/FullPlayerModal';
 import PlaylistPickerModal from './src/components/PlaylistPickerModal';
 
+const IS_WEB = Platform.OS === 'web';
+const WebView = IS_WEB ? null : require('react-native-webview').WebView;
 const SILENCE_ASSET = require('./assets/silence.wav');
 
 export default function App() {
@@ -85,6 +86,7 @@ export default function App() {
   const currentTrackRef = useRef(null);
   const userPausedRef = useRef(false);
   const endedLockRef = useRef(false);
+  const skipNextSuggestRef = useRef(false);
 
   useEffect(() => {
     queueRef.current = queue;
@@ -99,27 +101,29 @@ export default function App() {
     let mounted = true;
 
     async function init() {
-      try {
-        await setAudioModeAsync({
-          playsInSilentMode: true,
-          shouldPlayInBackground: true,
-          interruptionMode: 'mixWithOthers',
-        });
-      } catch {
+      if (!IS_WEB) {
         try {
           await setAudioModeAsync({
             playsInSilentMode: true,
             shouldPlayInBackground: true,
+            interruptionMode: 'mixWithOthers',
           });
+        } catch {
+          try {
+            await setAudioModeAsync({
+              playsInSilentMode: true,
+              shouldPlayInBackground: true,
+            });
+          } catch {}
+        }
+
+        try {
+          const keepAlive = createAudioPlayer(SILENCE_ASSET);
+          keepAlive.loop = true;
+          keepAlive.volume = 0.01;
+          keepAlivePlayerRef.current = keepAlive;
         } catch {}
       }
-
-      try {
-        const keepAlive = createAudioPlayer(SILENCE_ASSET);
-        keepAlive.loop = true;
-        keepAlive.volume = 0.01;
-        keepAlivePlayerRef.current = keepAlive;
-      } catch {}
 
       const [saved, pls, recents, lastSession] = await Promise.all([
         getSavedTracks(),
@@ -137,6 +141,7 @@ export default function App() {
         setCurrentTrack(lastSession.track);
         setQueue(lastSession.queue || [lastSession.track]);
         setCurrentIndex(lastSession.index || 0);
+        if (IS_WEB) setDurationSec(180);
       }
     }
 
@@ -150,8 +155,9 @@ export default function App() {
     };
   }, []);
 
-  // 2. 화면 잠금 / 백그라운드 전환 즉시 복구
+  // 2. 화면 잠금 / 백그라운드 전환 즉시 복구 (모바일 전용)
   useEffect(() => {
+    if (IS_WEB) return;
     const sub = AppState.addEventListener('change', (nextState) => {
       if (
         (nextState === 'background' || nextState === 'inactive') &&
@@ -175,8 +181,30 @@ export default function App() {
     return () => sub.remove();
   }, []);
 
+  // 2-1. PC 웹 브라우저 UI 테스트용 시뮬레이션 타이머
+  useEffect(() => {
+    if (!IS_WEB || !isPlaying || !currentTrack) return;
+    const timer = setInterval(() => {
+      setPositionSec((prev) => {
+        if (prev + 0.5 >= durationSec) {
+          if (!endedLockRef.current) {
+            endedLockRef.current = true;
+            setTimeout(() => handleTrackEnd(), 0);
+          }
+          return durationSec;
+        }
+        return prev + 0.5;
+      });
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isPlaying, currentTrack, durationSec]);
+
   // 3. 검색어 입력 디바운스 자동완성
   useEffect(() => {
+    if (skipNextSuggestRef.current) {
+      skipNextSuggestRef.current = false;
+      return;
+    }
     const trimmed = query.trim();
     if (!trimmed) {
       setSuggestions([]);
@@ -207,17 +235,21 @@ export default function App() {
   }, [sleepMode, sleepRemainSec]);
 
   const startKeepAlive = () => {
+    if (IS_WEB) return;
     try { keepAlivePlayerRef.current?.play(); } catch {}
   };
 
   const stopKeepAlive = () => {
+    if (IS_WEB) return;
     try { keepAlivePlayerRef.current?.pause(); } catch {}
   };
 
   const pausePlayback = () => {
     userPausedRef.current = true;
-    webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('pause'); true;`);
-    stopKeepAlive();
+    if (!IS_WEB) {
+      webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('pause'); true;`);
+      stopKeepAlive();
+    }
     setIsPlaying(false);
   };
 
@@ -249,6 +281,17 @@ export default function App() {
     watchdogRetriedRef.current = false;
 
     setCurrentTrack(track);
+    saveLastPlaybackState(track, queueRef.current, indexRef.current);
+
+    if (IS_WEB) {
+      setIsLoadingAudio(false);
+      setIsAdPlaying(false);
+      setPositionSec(0);
+      setDurationSec(180);
+      setIsPlaying(true);
+      return;
+    }
+
     setIsLoadingAudio(true);
     setIsAdPlaying(false);
     setIsPlaying(false);
@@ -257,7 +300,6 @@ export default function App() {
 
     startKeepAlive();
     startLoadWatchdog(track);
-    saveLastPlaybackState(track, queueRef.current, indexRef.current);
 
     const safeMeta = toSafeJsLiteral({
       videoID: track.videoID,
@@ -266,7 +308,6 @@ export default function App() {
       thumbnailURL: track.thumbnailURL,
     });
 
-    // 이미 WebView가 열려 있으면 페이지 새로고침 없이 SPA 인앱 전환 우선 시도 (백그라운드 전환 안정성 핵심)
     if (!forceFullReload && webViewUrl && webViewLoadedRef.current && webViewRef.current) {
       webViewRef.current.injectJavaScript(`
         if (window.__loadTrack) {
@@ -277,7 +318,6 @@ export default function App() {
         true;
       `);
 
-      // 2.8초 내에 SPA 전환 응답이 없으면 전체 URL 로드로 자동 폴백
       spaFallbackTimerRef.current = setTimeout(() => {
         if (currentTrackRef.current?.videoID === track.videoID) {
           webViewLoadedRef.current = false;
@@ -295,6 +335,7 @@ export default function App() {
     const target = (typeof overrideTerm === 'string' ? overrideTerm : query).trim();
     if (!target) return;
     Keyboard.dismiss();
+    skipNextSuggestRef.current = true;
     setQuery(target);
     setSuggestions([]);
     setIsSearching(true);
@@ -314,6 +355,13 @@ export default function App() {
       setIsSearching(false);
     }
   };
+  const showNotice = (title, message) => {
+  if (Platform.OS === 'web') {
+    window.alert(`${title}\n${message}`);
+  } else {
+    Alert.alert(title, message);
+  }
+};
 
   const playTrackFromList = (track, list, shuffleStart = false) => {
     let targetQueue = [...list];
@@ -358,6 +406,11 @@ export default function App() {
 
     if (mode === 'one' || (mode === 'all' && q.length <= 1)) {
       endedLockRef.current = false;
+      if (IS_WEB) {
+        setPositionSec(0);
+        setIsPlaying(true);
+        return;
+      }
       webViewRef.current?.injectJavaScript(`
         window.__endedNotifiedId = '';
         window.__playerControl('seek', 0);
@@ -382,7 +435,11 @@ export default function App() {
   };
 
   const togglePlayPause = () => {
-    // 앱 재실행 후 복원된 곡을 처음 재생할 때 WebView 자동 로드
+    if (IS_WEB) {
+      if (!currentTrack) return;
+      setIsPlaying((prev) => !prev);
+      return;
+    }
     if (!webViewUrl && currentTrack) {
       loadAndPlay(currentTrack, true);
       return;
@@ -410,8 +467,10 @@ export default function App() {
   const playPrev = () => {
     const q = queueRef.current;
     if (q.length === 0) return;
-    if (positionSec > 3 && webViewRef.current) {
-      webViewRef.current.injectJavaScript(`window.__playerControl && window.__playerControl('seek', 0); true;`);
+    if (positionSec > 3) {
+      if (!IS_WEB) {
+        webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('seek', 0); true;`);
+      }
       setPositionSec(0);
       return;
     }
@@ -423,7 +482,9 @@ export default function App() {
 
   const handleSeek = (targetSec) => {
     setPositionSec(targetSec);
-    webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('seek', ${targetSec}); true;`);
+    if (!IS_WEB) {
+      webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('seek', ${targetSec}); true;`);
+    }
   };
 
   const handleCycleRepeat = () => {
@@ -616,442 +677,483 @@ export default function App() {
   };
 
   return (
-    <View style={styles.container}>
-      <StatusBar barStyle="light-content" />
+    <View style={styles.outerShell}>
+      <View style={styles.container}>
+        <StatusBar barStyle="light-content" />
 
-      {webViewUrl && (
-        <View style={styles.backgroundEngine} pointerEvents="none">
-          <WebView
-            key={webViewKey}
-            ref={webViewRef}
-            source={{ uri: webViewUrl }}
-            userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
-            allowsInlineMediaPlayback={true}
-            allowsPictureInPictureMediaPlayback={true}
-            mediaPlaybackRequiresUserAction={false}
-            allowsAirPlayForMediaPlayback={true}
-            javaScriptEnabled={true}
-            domStorageEnabled={true}
-            injectedJavaScriptBeforeContentLoaded={YOUTUBE_DOM_CONTROLLER}
-            injectedJavaScript={YOUTUBE_DOM_CONTROLLER}
-            onShouldStartLoadWithRequest={handleShouldStartLoad}
-            onLoadEnd={() => {
-              webViewLoadedRef.current = true;
-              webViewRef.current?.injectJavaScript(YOUTUBE_DOM_CONTROLLER);
-              if (currentTrackRef.current) {
-                const safeMeta = toSafeJsLiteral({
-                  videoID: currentTrackRef.current.videoID,
-                  title: currentTrackRef.current.title,
-                  artist: currentTrackRef.current.artist,
-                  thumbnailURL: currentTrackRef.current.thumbnailURL,
-                });
-                webViewRef.current?.injectJavaScript(
-                  `window.__updateMediaMeta && window.__updateMediaMeta(${safeMeta}); true;`
-                );
-              }
-            }}
-            onContentProcessDidTerminate={() => {
-              webViewLoadedRef.current = false;
-              setWebViewKey((k) => k + 1);
-            }}
-            onError={() => {
-              clearTimers();
-              setIsLoadingAudio(false);
-            }}
-            onMessage={handleWebViewMessage}
-          />
-        </View>
-      )}
+        {!IS_WEB && WebView && webViewUrl && (
+          <View style={styles.backgroundEngine} pointerEvents="none">
+            <WebView
+              key={webViewKey}
+              ref={webViewRef}
+              source={{ uri: webViewUrl }}
+              userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+              allowsInlineMediaPlayback={true}
+              allowsPictureInPictureMediaPlayback={true}
+              mediaPlaybackRequiresUserAction={false}
+              allowsAirPlayForMediaPlayback={true}
+              javaScriptEnabled={true}
+              domStorageEnabled={true}
+              injectedJavaScriptBeforeContentLoaded={YOUTUBE_DOM_CONTROLLER}
+              injectedJavaScript={YOUTUBE_DOM_CONTROLLER}
+              onShouldStartLoadWithRequest={handleShouldStartLoad}
+              onLoadEnd={() => {
+                webViewLoadedRef.current = true;
+                webViewRef.current?.injectJavaScript(YOUTUBE_DOM_CONTROLLER);
+                if (currentTrackRef.current) {
+                  const safeMeta = toSafeJsLiteral({
+                    videoID: currentTrackRef.current.videoID,
+                    title: currentTrackRef.current.title,
+                    artist: currentTrackRef.current.artist,
+                    thumbnailURL: currentTrackRef.current.thumbnailURL,
+                  });
+                  webViewRef.current?.injectJavaScript(
+                    `window.__updateMediaMeta && window.__updateMediaMeta(${safeMeta}); true;`
+                  );
+                }
+              }}
+              onContentProcessDidTerminate={() => {
+                webViewLoadedRef.current = false;
+                setWebViewKey((k) => k + 1);
+              }}
+              onError={() => {
+                clearTimers();
+                setIsLoadingAudio(false);
+              }}
+              onMessage={handleWebViewMessage}
+            />
+          </View>
+        )}
 
-      <View style={styles.mainLayer}>
-        <View style={styles.header}>
-          <Text style={styles.headerTitle}>
-            {activeTab === 'search'
-              ? '검색'
-              : activeTab === 'library'
-              ? '보관함'
-              : activePlaylist
-              ? activePlaylist.name
-              : '플레이리스트'}
-          </Text>
-          {activeTab === 'playlists' && activePlaylist && (
-            <TouchableOpacity onPress={() => setSelectedPlaylistId(null)}>
-              <Text style={styles.backText}>목록으로</Text>
-            </TouchableOpacity>
+        <View style={styles.mainLayer}>
+          {IS_WEB && (
+            <View style={styles.webPreviewBanner}>
+              <Text style={styles.webPreviewText}>PC 웹 UI 미리보기 모드 (시뮬레이션 재생)</Text>
+            </View>
           )}
-        </View>
 
-        {/* 탭 1: 검색 */}
-        {activeTab === 'search' && (
-          <View style={styles.content}>
-            <View style={styles.searchBar}>
+          <View style={styles.header}>
+            <Text style={styles.headerTitle}>
+              {activeTab === 'search'
+                ? '검색'
+                : activeTab === 'library'
+                ? '보관함'
+                : activePlaylist
+                ? activePlaylist.name
+                : '플레이리스트'}
+            </Text>
+            {activeTab === 'playlists' && activePlaylist && (
+              <TouchableOpacity onPress={() => setSelectedPlaylistId(null)}>
+                <Text style={styles.backText}>목록으로</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          {/* 탭 1: 검색 */}
+          {activeTab === 'search' && (
+            <View style={styles.content}>
+              <View style={styles.searchBar}>
               <Ionicons name="search" size={18} color="#8E8E93" />
               <TextInput
                 style={styles.searchInput}
-                placeholder="곡, 아티스트 검색 (길게 누르면 다음 곡 예약)"
+                placeholder="곡, 아티스트 검색"
                 placeholderTextColor="#8E8E93"
                 value={query}
                 onChangeText={setQuery}
                 onSubmitEditing={() => handleSearch()}
+                onKeyPress={(e) => {
+                  if (e.nativeEvent.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    handleSearch();
+                  }
+                }}
                 returnKeyType="search"
               />
               {query.length > 0 && (
-                <TouchableOpacity onPress={() => { setQuery(''); setSuggestions([]); }}>
+                <TouchableOpacity
+                  onPress={() => {
+                    setQuery('');
+                    setSuggestions([]);
+                  }}
+                  style={{ marginRight: 6 }}
+                >
                   <Ionicons name="close-circle" size={18} color="#8E8E93" />
                 </TouchableOpacity>
               )}
+              <TouchableOpacity
+                onPress={() => handleSearch()}
+                style={{
+                  backgroundColor: '#FF2D55',
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                }}
+              >
+                <Text style={{ color: '#FFF', fontSize: 12, fontWeight: '700' }}>검색</Text>
+              </TouchableOpacity>
             </View>
 
-            {/* 실시간 자동완성 */}
-            {suggestions.length > 0 && (
-              <View style={styles.suggestBox}>
-                {suggestions.map((sug) => (
-                  <TouchableOpacity
-                    key={sug}
-                    style={styles.suggestRow}
-                    onPress={() => handleSearch(sug)}
-                  >
-                    <Ionicons name="search-outline" size={15} color="#8E8E93" />
-                    <Text style={styles.suggestText} numberOfLines={1}>{sug}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            )}
-
-            {/* 최근 검색어 (검색어 비었을 때) */}
-            {!query && searchResults.length === 0 && recentSearches.length > 0 && (
-              <View style={styles.recentSection}>
-                <View style={styles.recentHeader}>
-                  <Text style={styles.recentTitle}>최근 검색어</Text>
-                  <TouchableOpacity
-                    onPress={async () => setRecentSearches(await clearRecentSearches())}
-                  >
-                    <Text style={styles.clearText}>전체 삭제</Text>
-                  </TouchableOpacity>
-                </View>
-                <View style={styles.chipWrap}>
-                  {recentSearches.map((term) => (
-                    <View key={term} style={styles.chip}>
-                      <TouchableOpacity onPress={() => handleSearch(term)}>
-                        <Text style={styles.chipText}>{term}</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={{ marginLeft: 6 }}
-                        onPress={async () => setRecentSearches(await removeRecentSearch(term))}
-                      >
-                        <Ionicons name="close" size={14} color="#8E8E93" />
-                      </TouchableOpacity>
-                    </View>
+              {suggestions.length > 0 && (
+                <View style={styles.suggestBox}>
+                  {suggestions.map((sug) => (
+                    <TouchableOpacity
+                      key={sug}
+                      style={styles.suggestRow}
+                      onPress={() => handleSearch(sug)}
+                    >
+                      <Ionicons name="search-outline" size={15} color="#8E8E93" />
+                      <Text style={styles.suggestText} numberOfLines={1}>{sug}</Text>
+                    </TouchableOpacity>
                   ))}
                 </View>
-              </View>
-            )}
+              )}
 
-            {isSearching ? (
-              <ActivityIndicator size="large" color="#FF2D55" style={{ marginTop: 40 }} />
-            ) : (
-              <FlatList
-                data={searchResults}
-                keyExtractor={(item) => item.videoID}
-                renderItem={(props) => renderTrackItem(props, searchResults)}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ paddingBottom: 170 }}
-              />
-            )}
-          </View>
-        )}
-
-        {/* 탭 2: 보관함 (좋아요 곡) */}
-        {activeTab === 'library' && (
-          <View style={styles.content}>
-            {savedTracks.length > 0 && (
-              <View style={styles.libraryActions}>
-                <TouchableOpacity
-                  style={styles.playAllBtn}
-                  onPress={() => playTrackFromList(savedTracks[0], savedTracks, false)}
-                >
-                  <Ionicons name="play" size={18} color="#FFF" />
-                  <Text style={styles.playAllText}>전체 재생</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.shuffleBtn}
-                  onPress={() => playTrackFromList(savedTracks[0], savedTracks, true)}
-                >
-                  <Ionicons name="shuffle" size={18} color="#FFF" />
-                  <Text style={styles.playAllText}>셔플</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {savedTracks.length === 0 ? (
-              <View style={styles.emptyBox}>
-                <Ionicons name="heart-outline" size={48} color="#48484A" />
-                <Text style={styles.emptyText}>하트를 눌러 곡을 보관함에 담아보세요.</Text>
-              </View>
-            ) : (
-              <FlatList
-                data={savedTracks}
-                keyExtractor={(item) => item.videoID}
-                renderItem={(props) => renderTrackItem(props, savedTracks)}
-                contentContainerStyle={{ paddingBottom: 170 }}
-              />
-            )}
-          </View>
-        )}
-
-        {/* 탭 3: 커스텀 플레이리스트 */}
-        {activeTab === 'playlists' && (
-          <View style={styles.content}>
-            {!activePlaylist ? (
-              <>
-                <View style={styles.createPlaylistRow}>
-                  <TextInput
-                    style={styles.playlistInput}
-                    placeholder="새 플레이리스트 이름 (예: 운동, 드라이브)"
-                    placeholderTextColor="#8E8E93"
-                    value={newPlaylistName}
-                    onChangeText={setNewPlaylistName}
-                    onSubmitEditing={async () => {
-                      if (!newPlaylistName.trim()) return;
-                      await handleCreatePlaylist(newPlaylistName);
-                      setNewPlaylistName('');
-                    }}
-                  />
-                  <TouchableOpacity
-                    style={styles.createPlaylistBtn}
-                    onPress={async () => {
-                      if (!newPlaylistName.trim()) return;
-                      await handleCreatePlaylist(newPlaylistName);
-                      setNewPlaylistName('');
-                    }}
-                  >
-                    <Ionicons name="add" size={22} color="#FFF" />
-                  </TouchableOpacity>
-                </View>
-
-                {playlists.length === 0 ? (
-                  <View style={styles.emptyBox}>
-                    <Ionicons name="albums-outline" size={48} color="#48484A" />
-                    <Text style={styles.emptyText}>나만의 플레이리스트를 만들어 보세요.</Text>
+              {!query && searchResults.length === 0 && recentSearches.length > 0 && (
+                <View style={styles.recentSection}>
+                  <View style={styles.recentHeader}>
+                    <Text style={styles.recentTitle}>최근 검색어</Text>
+                    <TouchableOpacity
+                      onPress={async () => setRecentSearches(await clearRecentSearches())}
+                    >
+                      <Text style={styles.clearText}>전체 삭제</Text>
+                    </TouchableOpacity>
                   </View>
-                ) : (
-                  <FlatList
-                    data={playlists}
-                    keyExtractor={(item) => item.id}
-                    contentContainerStyle={{ paddingBottom: 170 }}
-                    renderItem={({ item }) => (
-                      <TouchableOpacity
-                        style={styles.playlistCard}
-                        onPress={() => setSelectedPlaylistId(item.id)}
-                      >
-                        {item.tracks?.[0]?.thumbnailURL ? (
-                          <Image
-                            source={{ uri: item.tracks[0].thumbnailURL }}
-                            style={styles.playlistThumb}
-                          />
-                        ) : (
-                          <View style={[styles.playlistThumb, styles.playlistThumbEmpty]}>
-                            <Ionicons name="musical-notes" size={22} color="#8E8E93" />
-                          </View>
-                        )}
-                        <View style={styles.trackInfo}>
-                          <Text style={styles.trackTitle} numberOfLines={1}>
-                            {item.name}
-                          </Text>
-                          <Text style={styles.trackMeta}>{item.tracks?.length || 0}곡</Text>
-                        </View>
-                        <TouchableOpacity
-                          style={styles.iconBtn}
-                          onPress={() => handleDeletePlaylist(item)}
-                        >
-                          <Ionicons name="trash-outline" size={20} color="#8E8E93" />
+                  <View style={styles.chipWrap}>
+                    {recentSearches.map((term) => (
+                      <View key={term} style={styles.chip}>
+                        <TouchableOpacity onPress={() => handleSearch(term)}>
+                          <Text style={styles.chipText}>{term}</Text>
                         </TouchableOpacity>
-                      </TouchableOpacity>
-                    )}
-                  />
-                )}
-              </>
-            ) : (
-              <>
-                {activePlaylist.tracks.length > 0 && (
-                  <View style={styles.libraryActions}>
-                    <TouchableOpacity
-                      style={styles.playAllBtn}
-                      onPress={() =>
-                        playTrackFromList(activePlaylist.tracks[0], activePlaylist.tracks, false)
-                      }
-                    >
-                      <Ionicons name="play" size={18} color="#FFF" />
-                      <Text style={styles.playAllText}>전체 재생</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.shuffleBtn}
-                      onPress={() =>
-                        playTrackFromList(activePlaylist.tracks[0], activePlaylist.tracks, true)
-                      }
-                    >
-                      <Ionicons name="shuffle" size={18} color="#FFF" />
-                      <Text style={styles.playAllText}>셔플</Text>
-                    </TouchableOpacity>
+                        <TouchableOpacity
+                          style={{ marginLeft: 6 }}
+                          onPress={async () => setRecentSearches(await removeRecentSearch(term))}
+                        >
+                          <Ionicons name="close" size={14} color="#8E8E93" />
+                        </TouchableOpacity>
+                      </View>
+                    ))}
                   </View>
-                )}
+                </View>
+              )}
 
-                {activePlaylist.tracks.length === 0 ? (
-                  <View style={styles.emptyBox}>
-                    <Text style={styles.emptyText}>검색이나 보관함에서 (+) 버튼으로 곡을 추가하세요.</Text>
-                  </View>
-                ) : (
-                  <FlatList
-                    data={activePlaylist.tracks}
-                    keyExtractor={(item) => item.videoID}
-                    renderItem={(props) =>
-                      renderTrackItem(props, activePlaylist.tracks, activePlaylist.id)
-                    }
-                    contentContainerStyle={{ paddingBottom: 170 }}
-                  />
-                )}
-              </>
-            )}
-          </View>
-        )}
-
-        {/* 하단 미니 플레이어 */}
-        {currentTrack && (
-          <TouchableOpacity
-            style={styles.miniPlayer}
-            activeOpacity={0.9}
-            onPress={() => setIsFullPlayerOpen(true)}
-          >
-            <View style={styles.miniTop}>
-              <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.miniThumb} />
-              <View style={styles.miniInfo}>
-                <Text style={styles.miniTitle} numberOfLines={1}>
-                  {currentTrack.title}
-                </Text>
-                <Text style={styles.miniArtist} numberOfLines={1}>
-                  {isAdPlaying
-                    ? '광고 스킵 가속 중...'
-                    : sleepTimerLabel
-                    ? `${currentTrack.artist} • 취침 ${sleepTimerLabel}`
-                    : currentTrack.artist}
-                </Text>
-              </View>
-              {isLoadingAudio ? (
-                <ActivityIndicator color="#FF2D55" style={{ marginRight: 12 }} />
+              {isSearching ? (
+                <ActivityIndicator size="large" color="#FF2D55" style={{ marginTop: 40 }} />
               ) : (
-                <View style={styles.miniControls}>
-                  <TouchableOpacity onPress={togglePlayPause} style={styles.miniBtn}>
-                    <Ionicons name={isPlaying ? 'pause' : 'play'} size={24} color="#FFF" />
+                <FlatList
+                  data={searchResults}
+                  keyExtractor={(item) => item.videoID}
+                  renderItem={(props) => renderTrackItem(props, searchResults)}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ paddingBottom: 170 }}
+                />
+              )}
+            </View>
+          )}
+
+          {/* 탭 2: 보관함 (좋아요 곡) */}
+          {activeTab === 'library' && (
+            <View style={styles.content}>
+              {savedTracks.length > 0 && (
+                <View style={styles.libraryActions}>
+                  <TouchableOpacity
+                    style={styles.playAllBtn}
+                    onPress={() => playTrackFromList(savedTracks[0], savedTracks, false)}
+                  >
+                    <Ionicons name="play" size={18} color="#FFF" />
+                    <Text style={styles.playAllText}>전체 재생</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={playNext} style={styles.miniBtn}>
-                    <Ionicons name="play-forward" size={22} color="#FFF" />
+                  <TouchableOpacity
+                    style={styles.shuffleBtn}
+                    onPress={() => playTrackFromList(savedTracks[0], savedTracks, true)}
+                  >
+                    <Ionicons name="shuffle" size={18} color="#FFF" />
+                    <Text style={styles.playAllText}>셔플</Text>
                   </TouchableOpacity>
                 </View>
               )}
+
+              {savedTracks.length === 0 ? (
+                <View style={styles.emptyBox}>
+                  <Ionicons name="heart-outline" size={48} color="#48484A" />
+                  <Text style={styles.emptyText}>하트를 눌러 곡을 보관함에 담아보세요.</Text>
+                </View>
+              ) : (
+                <FlatList
+                  data={savedTracks}
+                  keyExtractor={(item) => item.videoID}
+                  renderItem={(props) => renderTrackItem(props, savedTracks)}
+                  contentContainerStyle={{ paddingBottom: 170 }}
+                />
+              )}
             </View>
-            <View style={styles.miniProgressBg}>
-              <View style={[styles.miniProgressFill, { width: `${progressRatio * 100}%` }]} />
+          )}
+
+          {/* 탭 3: 커스텀 플레이리스트 */}
+          {activeTab === 'playlists' && (
+            <View style={styles.content}>
+              {!activePlaylist ? (
+                <>
+                  <View style={styles.createPlaylistRow}>
+                    <TextInput
+                      style={styles.playlistInput}
+                      placeholder="새 플레이리스트 이름 (예: 운동, 드라이브)"
+                      placeholderTextColor="#8E8E93"
+                      value={newPlaylistName}
+                      onChangeText={setNewPlaylistName}
+                      onSubmitEditing={async () => {
+                        if (!newPlaylistName.trim()) return;
+                        await handleCreatePlaylist(newPlaylistName);
+                        setNewPlaylistName('');
+                      }}
+                    />
+                    <TouchableOpacity
+                      style={styles.createPlaylistBtn}
+                      onPress={async () => {
+                        if (!newPlaylistName.trim()) return;
+                        await handleCreatePlaylist(newPlaylistName);
+                        setNewPlaylistName('');
+                      }}
+                    >
+                      <Ionicons name="add" size={22} color="#FFF" />
+                    </TouchableOpacity>
+                  </View>
+
+                  {playlists.length === 0 ? (
+                    <View style={styles.emptyBox}>
+                      <Ionicons name="albums-outline" size={48} color="#48484A" />
+                      <Text style={styles.emptyText}>나만의 플레이리스트를 만들어 보세요.</Text>
+                    </View>
+                  ) : (
+                    <FlatList
+                      data={playlists}
+                      keyExtractor={(item) => item.id}
+                      contentContainerStyle={{ paddingBottom: 170 }}
+                      renderItem={({ item }) => (
+                        <TouchableOpacity
+                          style={styles.playlistCard}
+                          onPress={() => setSelectedPlaylistId(item.id)}
+                        >
+                          {item.tracks?.[0]?.thumbnailURL ? (
+                            <Image
+                              source={{ uri: item.tracks[0].thumbnailURL }}
+                              style={styles.playlistThumb}
+                            />
+                          ) : (
+                            <View style={[styles.playlistThumb, styles.playlistThumbEmpty]}>
+                              <Ionicons name="musical-notes" size={22} color="#8E8E93" />
+                            </View>
+                          )}
+                          <View style={styles.trackInfo}>
+                            <Text style={styles.trackTitle} numberOfLines={1}>
+                              {item.name}
+                            </Text>
+                            <Text style={styles.trackMeta}>{item.tracks?.length || 0}곡</Text>
+                          </View>
+                          <TouchableOpacity
+                            style={styles.iconBtn}
+                            onPress={() => handleDeletePlaylist(item)}
+                          >
+                            <Ionicons name="trash-outline" size={20} color="#8E8E93" />
+                          </TouchableOpacity>
+                        </TouchableOpacity>
+                      )}
+                    />
+                  )}
+                </>
+              ) : (
+                <>
+                  {activePlaylist.tracks.length > 0 && (
+                    <View style={styles.libraryActions}>
+                      <TouchableOpacity
+                        style={styles.playAllBtn}
+                        onPress={() =>
+                          playTrackFromList(activePlaylist.tracks[0], activePlaylist.tracks, false)
+                        }
+                      >
+                        <Ionicons name="play" size={18} color="#FFF" />
+                        <Text style={styles.playAllText}>전체 재생</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.shuffleBtn}
+                        onPress={() =>
+                          playTrackFromList(activePlaylist.tracks[0], activePlaylist.tracks, true)
+                        }
+                      >
+                        <Ionicons name="shuffle" size={18} color="#FFF" />
+                        <Text style={styles.playAllText}>셔플</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  {activePlaylist.tracks.length === 0 ? (
+                    <View style={styles.emptyBox}>
+                      <Text style={styles.emptyText}>검색이나 보관함에서 (+) 버튼으로 곡을 추가하세요.</Text>
+                    </View>
+                  ) : (
+                    <FlatList
+                      data={activePlaylist.tracks}
+                      keyExtractor={(item) => item.videoID}
+                      renderItem={(props) =>
+                        renderTrackItem(props, activePlaylist.tracks, activePlaylist.id)
+                      }
+                      contentContainerStyle={{ paddingBottom: 170 }}
+                    />
+                  )}
+                </>
+              )}
             </View>
-          </TouchableOpacity>
-        )}
+          )}
 
-        {/* 하단 3탭 바 */}
-        <View style={styles.tabBar}>
-          <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('search')}>
-            <Ionicons
-              name="search"
-              size={23}
-              color={activeTab === 'search' ? '#FF2D55' : '#8E8E93'}
-            />
-            <Text style={[styles.tabLabel, activeTab === 'search' && { color: '#FF2D55' }]}>
-              검색
-            </Text>
-          </TouchableOpacity>
+          {/* 하단 미니 플레이어 */}
+          {currentTrack && (
+            <TouchableOpacity
+              style={styles.miniPlayer}
+              activeOpacity={0.9}
+              onPress={() => setIsFullPlayerOpen(true)}
+            >
+              <View style={styles.miniTop}>
+                <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.miniThumb} />
+                <View style={styles.miniInfo}>
+                  <Text style={styles.miniTitle} numberOfLines={1}>
+                    {currentTrack.title}
+                  </Text>
+                  <Text style={styles.miniArtist} numberOfLines={1}>
+                    {isAdPlaying
+                      ? '광고 스킵 가속 중...'
+                      : sleepTimerLabel
+                      ? `${currentTrack.artist} • 취침 ${sleepTimerLabel}`
+                      : currentTrack.artist}
+                  </Text>
+                </View>
+                {isLoadingAudio ? (
+                  <ActivityIndicator color="#FF2D55" style={{ marginRight: 12 }} />
+                ) : (
+                  <View style={styles.miniControls}>
+                    <TouchableOpacity onPress={togglePlayPause} style={styles.miniBtn}>
+                      <Ionicons name={isPlaying ? 'pause' : 'play'} size={24} color="#FFF" />
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={playNext} style={styles.miniBtn}>
+                      <Ionicons name="play-forward" size={22} color="#FFF" />
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+              <View style={styles.miniProgressBg}>
+                <View style={[styles.miniProgressFill, { width: `${progressRatio * 100}%` }]} />
+              </View>
+            </TouchableOpacity>
+          )}
 
-          <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('library')}>
-            <Ionicons
-              name="heart"
-              size={23}
-              color={activeTab === 'library' ? '#FF2D55' : '#8E8E93'}
-            />
-            <Text style={[styles.tabLabel, activeTab === 'library' && { color: '#FF2D55' }]}>
-              보관함
-            </Text>
-          </TouchableOpacity>
+          {/* 하단 3탭 바 */}
+          <View style={styles.tabBar}>
+            <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('search')}>
+              <Ionicons
+                name="search"
+                size={23}
+                color={activeTab === 'search' ? '#FF2D55' : '#8E8E93'}
+              />
+              <Text style={[styles.tabLabel, activeTab === 'search' && { color: '#FF2D55' }]}>
+                검색
+              </Text>
+            </TouchableOpacity>
 
-          <TouchableOpacity
-            style={styles.tabItem}
-            onPress={() => {
-              setActiveTab('playlists');
-              setSelectedPlaylistId(null);
-            }}
-          >
-            <Ionicons
-              name="albums"
-              size={23}
-              color={activeTab === 'playlists' ? '#FF2D55' : '#8E8E93'}
-            />
-            <Text style={[styles.tabLabel, activeTab === 'playlists' && { color: '#FF2D55' }]}>
-              플레이리스트
-            </Text>
-          </TouchableOpacity>
+            <TouchableOpacity style={styles.tabItem} onPress={() => setActiveTab('library')}>
+              <Ionicons
+                name="heart"
+                size={23}
+                color={activeTab === 'library' ? '#FF2D55' : '#8E8E93'}
+              />
+              <Text style={[styles.tabLabel, activeTab === 'library' && { color: '#FF2D55' }]}>
+                보관함
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.tabItem}
+              onPress={() => {
+                setActiveTab('playlists');
+                setSelectedPlaylistId(null);
+              }}
+            >
+              <Ionicons
+                name="albums"
+                size={23}
+                color={activeTab === 'playlists' ? '#FF2D55' : '#8E8E93'}
+              />
+              <Text style={[styles.tabLabel, activeTab === 'playlists' && { color: '#FF2D55' }]}>
+                플레이리스트
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
+
+        <FullPlayerModal
+          visible={isFullPlayerOpen}
+          onClose={() => setIsFullPlayerOpen(false)}
+          currentTrack={currentTrack}
+          isPlaying={isPlaying}
+          isLoadingAudio={isLoadingAudio}
+          isAdPlaying={isAdPlaying}
+          positionSec={positionSec}
+          durationSec={durationSec}
+          repeatMode={repeatMode}
+          isShuffle={isShuffle}
+          queue={queue}
+          currentIndex={currentIndex}
+          isSaved={currentTrack ? isTrackSaved(currentTrack.videoID) : false}
+          sleepTimerLabel={sleepTimerLabel}
+          onTogglePlayPause={togglePlayPause}
+          onPlayNext={playNext}
+          onPlayPrev={playPrev}
+          onSeek={handleSeek}
+          onCycleRepeat={handleCycleRepeat}
+          onToggleShuffle={handleToggleShuffle}
+          onToggleSave={handleToggleSave}
+          onOpenPlaylistPicker={(t) => setPickerTrack(t)}
+          onSelectQueueIndex={(idx) => {
+            indexRef.current = idx;
+            setCurrentIndex(idx);
+            loadAndPlay(queue[idx]);
+          }}
+          onRemoveQueueIndex={(idx) => {
+            const nextQ = queue.filter((_, i) => i !== idx);
+            const nextIdx = idx < currentIndex ? currentIndex - 1 : currentIndex;
+            queueRef.current = nextQ;
+            indexRef.current = nextIdx;
+            setQueue(nextQ);
+            setCurrentIndex(nextIdx);
+          }}
+          onSetSleepTimer={handleSetSleepTimer}
+          onReloadEngine={() => currentTrack && loadAndPlay(currentTrack, true)}
+        />
+
+        <PlaylistPickerModal
+          visible={Boolean(pickerTrack)}
+          track={pickerTrack}
+          playlists={playlists}
+          onClose={() => setPickerTrack(null)}
+          onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
+          onCreatePlaylist={handleCreatePlaylist}
+        />
       </View>
-
-      <FullPlayerModal
-        visible={isFullPlayerOpen}
-        onClose={() => setIsFullPlayerOpen(false)}
-        currentTrack={currentTrack}
-        isPlaying={isPlaying}
-        isLoadingAudio={isLoadingAudio}
-        isAdPlaying={isAdPlaying}
-        positionSec={positionSec}
-        durationSec={durationSec}
-        repeatMode={repeatMode}
-        isShuffle={isShuffle}
-        queue={queue}
-        currentIndex={currentIndex}
-        isSaved={currentTrack ? isTrackSaved(currentTrack.videoID) : false}
-        sleepTimerLabel={sleepTimerLabel}
-        onTogglePlayPause={togglePlayPause}
-        onPlayNext={playNext}
-        onPlayPrev={playPrev}
-        onSeek={handleSeek}
-        onCycleRepeat={handleCycleRepeat}
-        onToggleShuffle={handleToggleShuffle}
-        onToggleSave={handleToggleSave}
-        onOpenPlaylistPicker={(t) => setPickerTrack(t)}
-        onSelectQueueIndex={(idx) => {
-          indexRef.current = idx;
-          setCurrentIndex(idx);
-          loadAndPlay(queue[idx]);
-        }}
-        onRemoveQueueIndex={(idx) => {
-          const nextQ = queue.filter((_, i) => i !== idx);
-          const nextIdx = idx < currentIndex ? currentIndex - 1 : currentIndex;
-          queueRef.current = nextQ;
-          indexRef.current = nextIdx;
-          setQueue(nextQ);
-          setCurrentIndex(nextIdx);
-        }}
-        onSetSleepTimer={handleSetSleepTimer}
-        onReloadEngine={() => currentTrack && loadAndPlay(currentTrack, true)}
-      />
-
-      <PlaylistPickerModal
-        visible={Boolean(pickerTrack)}
-        track={pickerTrack}
-        playlists={playlists}
-        onClose={() => setPickerTrack(null)}
-        onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
-        onCreatePlaylist={handleCreatePlaylist}
-      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#000' },
+  outerShell: {
+    flex: 1,
+    backgroundColor: '#0A0A0A',
+    alignItems: 'center',
+  },
+  container: {
+    flex: 1,
+    width: '100%',
+    maxWidth: IS_WEB ? 430 : undefined,
+    backgroundColor: '#000',
+    borderLeftWidth: IS_WEB ? 1 : 0,
+    borderRightWidth: IS_WEB ? 1 : 0,
+    borderColor: '#2C2C2E',
+  },
   backgroundEngine: {
     position: 'absolute',
     top: 40,
@@ -1064,8 +1166,18 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#000',
     zIndex: 1,
-    paddingTop: Platform.OS === 'ios' ? 54 : (StatusBar.currentHeight || 24),
+    paddingTop: Platform.OS === 'ios' ? 54 : IS_WEB ? 12 : (StatusBar.currentHeight || 24),
   },
+  webPreviewBanner: {
+    backgroundColor: 'rgba(255, 45, 85, 0.16)',
+    paddingVertical: 5,
+    paddingHorizontal: 12,
+    marginHorizontal: 16,
+    marginBottom: 8,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  webPreviewText: { color: '#FF2D55', fontSize: 11, fontWeight: '600' },
   header: {
     flexDirection: 'row',
     alignItems: 'center',

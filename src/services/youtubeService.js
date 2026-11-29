@@ -1,11 +1,83 @@
+import { Platform } from 'react-native';
+
 const SEARCH_ENDPOINT = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
 const SUGGEST_ENDPOINT = 'https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=ko&gl=KR&q=';
-const SEARCH_TIMEOUT_MS = 10000;
-const SUGGEST_TIMEOUT_MS = 3500;
+const PIPED_INSTANCES = [
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.adminforge.de',
+  'https://api.piped.private.coffee',
+];
+const SEARCH_TIMEOUT_MS = 8000;
+const SUGGEST_TIMEOUT_MS = 3000;
+
+function formatSeconds(sec) {
+  if (!sec || sec <= 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+function getWebFallbackTracks(query) {
+  const encoded = encodeURIComponent(query);
+  return [1, 2, 3, 4, 5].map((num) => ({
+    videoID: `offline_${encoded}_${num}`,
+    title: `[오프라인 샘플 ${num}] ${query}`,
+    artist: '네트워크 확인 필요',
+    thumbnailURL: `https://picsum.photos/seed/${encoded}_${num}/320/180`,
+    durationText: `3:${10 + num}`,
+  }));
+}
+
+async function searchViaPiped(query) {
+  for (const baseUrl of PIPED_INSTANCES) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    try {
+      const res = await fetch(
+        `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (!res.ok) continue;
+
+      const data = await res.json();
+      const items = Array.isArray(data?.items) ? data.items : [];
+      const tracks = [];
+      const seen = new Set();
+
+      for (const item of items) {
+        if (item.type !== 'stream' || !item.url || !item.duration || item.duration <= 0) continue;
+        const match = item.url.match(/[?&]v=([^&]+)/);
+        const videoID = match ? match[1] : null;
+        if (!videoID || seen.has(videoID)) continue;
+
+        seen.add(videoID);
+        tracks.push({
+          videoID,
+          title: item.title || '제목 없음',
+          artist: item.uploaderName || '알 수 없는 아티스트',
+          thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
+          durationText: formatSeconds(item.duration),
+        });
+      }
+
+      if (tracks.length > 0) return tracks;
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
 
 export async function searchTracks(query) {
   const trimmed = (query || '').trim();
   if (!trimmed) return [];
+
+  // PC 웹 브라우저는 CORS가 허용된 Piped API로 실제 유튜브 검색 수행
+  if (Platform.OS === 'web') {
+    const webTracks = await searchViaPiped(trimmed);
+    return webTracks || getWebFallbackTracks(trimmed);
+  }
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
@@ -47,7 +119,6 @@ export async function searchTracks(query) {
         const videoID = r.videoId;
         const durationText = r.lengthText?.simpleText;
 
-        // 실시간 스트리밍 및 중복 ID 제외
         if (videoID && durationText && !seen.has(videoID)) {
           seen.add(videoID);
           tracks.push({
@@ -83,6 +154,26 @@ export async function searchTracks(query) {
 export async function getSearchSuggestions(query) {
   const trimmed = (query || '').trim();
   if (!trimmed) return [];
+
+  if (Platform.OS === 'web') {
+    for (const baseUrl of PIPED_INSTANCES) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      try {
+        const res = await fetch(
+          `${baseUrl}/suggestions?query=${encodeURIComponent(trimmed)}`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (!res.ok) continue;
+        const list = await res.json();
+        if (Array.isArray(list) && list.length > 0) return list.slice(0, 6);
+      } catch {
+        clearTimeout(timer);
+      }
+    }
+    return [];
+  }
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), SUGGEST_TIMEOUT_MS);
