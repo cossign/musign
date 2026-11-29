@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { Ionicons } from '@expo/vector-icons';
-import { searchTracks, getSearchSuggestions } from './src/services/youtubeService';
+import { searchTracks, getSearchSuggestions, getRelatedTracks } from './src/services/youtubeService';
 import {
   getSavedTracks,
   toggleSavedTrack,
@@ -77,6 +77,7 @@ export default function App() {
   const [repeatMode, setRepeatMode] = useState('all'); // 'off' | 'all' | 'one'
   const [isShuffle, setIsShuffle] = useState(false);
   const [isFullPlayerOpen, setIsFullPlayerOpen] = useState(false);
+  const [isLoadingRelated, setIsLoadingRelated] = useState(false);
 
   // 취침 타이머
   const [sleepMode, setSleepMode] = useState('off'); // 'off' | 'endOfTrack' | 'timer'
@@ -452,6 +453,62 @@ export default function App() {
     loadAndPlay(targetQueue[targetIdx]);
   }, []);
 
+  const fillQueueWithRelated = useCallback(
+    async (seedTrack, { replaceExisting = true, silent = false } = {}) => {
+      if (!seedTrack?.videoID) return;
+      setIsLoadingRelated(true);
+      try {
+        const related = await getRelatedTracks(seedTrack, 19);
+        if (currentTrackRef.current?.videoID !== seedTrack.videoID) return;
+
+        if (related.length > 0) {
+          let nextQueue;
+          let nextIndex = 0;
+
+          if (replaceExisting) {
+            nextQueue = [seedTrack, ...related];
+            nextIndex = 0;
+          } else {
+            const existing = queueRef.current;
+            const seen = new Set(existing.map((t) => t.videoID));
+            const uniqueRelated = related.filter((t) => !seen.has(t.videoID));
+            nextQueue = [...existing, ...uniqueRelated];
+            nextIndex = indexRef.current;
+          }
+
+          queueRef.current = nextQueue;
+          indexRef.current = nextIndex;
+          setQueue(nextQueue);
+          setCurrentIndex(nextIndex);
+          saveLastPlaybackState(seedTrack, nextQueue, nextIndex);
+          if (!silent) showToast(`추천곡 ${related.length}곡으로 대기열을 채웠습니다`);
+        } else if (!silent) {
+          showToast('추천곡을 불러오지 못했습니다');
+        }
+      } catch {
+        if (!silent) showToast('추천곡을 불러오지 못했습니다');
+      } finally {
+        setIsLoadingRelated(false);
+      }
+    },
+    [showToast]
+  );
+
+  const playTrackFromSearch = useCallback(
+    (track) => {
+      const initialQueue = [track];
+      queueRef.current = initialQueue;
+      indexRef.current = 0;
+      setQueue(initialQueue);
+      setCurrentIndex(0);
+      setIsShuffle(false);
+      loadAndPlay(track);
+      // 재생은 지연 없이 바로 시작하고, 비슷한 추천곡을 백그라운드에서 대기열에 자동 채움
+      fillQueueWithRelated(track, { replaceExisting: false, silent: true });
+    },
+    [fillQueueWithRelated]
+  );
+
   const addPlayNext = useCallback((track) => {
     if (!currentTrackRef.current) {
       playTrackFromList(track, [track]);
@@ -742,7 +799,7 @@ export default function App() {
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId) || null;
   const currentVideoID = currentTrack?.videoID || null;
 
-  const renderTrackList = (data, playlistContextId = null) => (
+  const renderTrackList = (data, playlistContextId = null, isSearchList = false) => (
     <FlatList
       data={data}
       keyExtractor={(item) => item.videoID}
@@ -758,7 +815,9 @@ export default function App() {
           isPlaying={isPlaying}
           isSaved={savedIdSet.has(item.videoID)}
           playlistContextId={playlistContextId}
-          onPress={(t) => playTrackFromList(t, data)}
+          onPress={(t) =>
+            isSearchList ? playTrackFromSearch(t) : playTrackFromList(t, data)
+          }
           onLongPress={addPlayNext}
           onActionPress={handleTrackAction}
           onSavePress={handleToggleSave}
@@ -933,7 +992,7 @@ export default function App() {
                   <Text style={styles.emptyText}>듣고 싶은 곡이나 아티스트를 검색해 보세요</Text>
                 </View>
               ) : (
-                renderTrackList(searchResults)
+                renderTrackList(searchResults, null, true)
               )}
             </View>
           )}
@@ -1215,6 +1274,11 @@ export default function App() {
               showToast('오디오를 다시 연결합니다');
             }
           }}
+          isLoadingRelated={isLoadingRelated}
+          onFillRelated={() =>
+            currentTrack &&
+            fillQueueWithRelated(currentTrack, { replaceExisting: true, silent: false })
+          }
         />
 
         <PlaylistPickerModal

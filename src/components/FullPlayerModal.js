@@ -51,6 +51,8 @@ export default function FullPlayerModal({
   onRemoveQueueIndex,
   onSetSleepTimer,
   onReloadEngine,
+  isLoadingRelated,
+  onFillRelated,
 }) {
   const [subView, setSubView] = useState('player'); // 'player' | 'queue' | 'sleep'
   const artScale = useRef(new Animated.Value(isPlaying ? 1 : 0.9)).current;
@@ -116,10 +118,31 @@ export default function FullPlayerModal({
             <View style={styles.subContainer}>
               <View style={styles.subHeader}>
                 <Text style={styles.subTitle}>재생 대기열 · {queue.length}곡</Text>
-                <TouchableOpacity onPress={() => setSubView('player')}>
-                  <Text style={styles.doneText}>완료</Text>
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+                  <TouchableOpacity
+                    onPress={onFillRelated}
+                    disabled={isLoadingRelated}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                  >
+                    {isLoadingRelated ? (
+                      <ActivityIndicator size="small" color="#FF2D55" />
+                    ) : (
+                      <Ionicons name="sparkles" size={14} color="#FF2D55" />
+                    )}
+                    <Text style={{ color: '#FF2D55', fontSize: 13, fontWeight: '600' }}>
+                      {isLoadingRelated ? '탐색 중' : '추천곡 채우기'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => setSubView('player')}>
+                    <Text style={styles.doneText}>완료</Text>
+                  </TouchableOpacity>
+                </View>
               </View>
+              {isLoadingRelated && queue.length <= 1 && (
+                <Text style={{ color: 'rgba(255,255,255,0.55)', fontSize: 13, marginBottom: 10 }}>
+                  비슷한 분위기의 추천곡을 대기열에 채우는 중...
+                </Text>
+              )}
               <FlatList
                 data={queue}
                 keyExtractor={(item, idx) => `${item.videoID}_${idx}`}

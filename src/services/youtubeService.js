@@ -1,20 +1,174 @@
 import { Platform } from 'react-native';
 
 const SEARCH_ENDPOINT = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
+const NEXT_ENDPOINT = 'https://www.youtube.com/youtubei/v1/next?prettyPrint=false';
 const SUGGEST_ENDPOINT = 'https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=ko&gl=KR&q=';
+
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
   'https://pipedapi.adminforge.de',
   'https://api.piped.private.coffee',
+  'https://pipedapi.leptons.xyz',
 ];
+
+const INVIDIOUS_INSTANCES = [
+  'https://inv.nadeko.net',
+  'https://yewtu.be',
+  'https://invidious.nerdvpn.de',
+];
+
 const SEARCH_TIMEOUT_MS = 8000;
-const SUGGEST_TIMEOUT_MS = 3000;
+const WEB_RACE_TIMEOUT_MS = 2800;
+
+const searchCache = new Map();
+const relatedCache = new Map();
+const suggestCache = new Map();
 
 function formatSeconds(sec) {
   if (!sec || sec <= 0) return '0:00';
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+function parseDurationToSeconds(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const parts = text.split(':').map((n) => parseInt(n, 10));
+  if (parts.some((n) => isNaN(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+// "[MV] 아티스트 - 곡제목 (Lyrics)" 등에서 핵심 곡 제목만 추출해 같은 곡 중복 추천 방지
+function extractCoreSongTitle(title) {
+  if (!title) return '';
+  let cleaned = title
+    .toLowerCase()
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\b(official|music\s*video|mv|m\/v|lyrics?|audio|live|ver\.?|feat\.?.*|ft\.?.*)\b/g, ' ');
+  if (cleaned.includes(' - ')) {
+    cleaned = cleaned.split(' - ').slice(1).join(' ');
+  }
+  return cleaned.replace(/[^a-z0-9가-힣]/g, '').trim();
+}
+
+function isSameSong(seedTitle, candidateTitle) {
+  const a = extractCoreSongTitle(seedTitle);
+  const b = extractCoreSongTitle(candidateTitle);
+  if (a.length < 3 || b.length < 3) return false;
+  return a === b || a.includes(b) || b.includes(a);
+}
+
+// 여러 공개 API에 동시 요청 후 가장 먼저 성공한 1곳의 결과만 즉시 반환 (나머지 요청은 즉시 취소)
+function raceFirstSuccess(tasks, timeoutMs = WEB_RACE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    if (!tasks || tasks.length === 0) {
+      resolve(null);
+      return;
+    }
+
+    let settled = false;
+    let remaining = tasks.length;
+    const controllers = tasks.map(() => new AbortController());
+
+    tasks.forEach((taskFn, idx) => {
+      const controller = controllers[idx];
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      Promise.resolve()
+        .then(() => taskFn(controller.signal))
+        .then((res) => {
+          clearTimeout(timer);
+          if (!settled && Array.isArray(res) && res.length > 0) {
+            settled = true;
+            controllers.forEach((c, i) => {
+              if (i !== idx) c.abort();
+            });
+            resolve(res);
+            return;
+          }
+          remaining -= 1;
+          if (!settled && remaining === 0) resolve(null);
+        })
+        .catch(() => {
+          clearTimeout(timer);
+          remaining -= 1;
+          if (!settled && remaining === 0) resolve(null);
+        });
+    });
+  });
+}
+
+function normalizePipedItems(items) {
+  if (!Array.isArray(items)) return [];
+  const tracks = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    if (item.type && item.type !== 'stream') continue;
+    if (!item.url || !item.duration || item.duration <= 0) continue;
+    const match = item.url.match(/[?&]v=([^&]+)/);
+    const videoID = match ? match[1] : null;
+    if (!videoID || seen.has(videoID)) continue;
+
+    seen.add(videoID);
+    tracks.push({
+      videoID,
+      title: item.title || '제목 없음',
+      artist: item.uploaderName || '알 수 없는 아티스트',
+      thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
+      durationText: formatSeconds(item.duration),
+      durationSec: item.duration,
+    });
+  }
+  return tracks;
+}
+
+function normalizeInvidiousItems(items) {
+  if (!Array.isArray(items)) return [];
+  const tracks = [];
+  const seen = new Set();
+
+  for (const item of items) {
+    if (item.type && item.type !== 'video') continue;
+    const videoID = item.videoId;
+    const dur = item.lengthSeconds || 0;
+    if (!videoID || dur <= 0 || seen.has(videoID)) continue;
+
+    seen.add(videoID);
+    tracks.push({
+      videoID,
+      title: item.title || '제목 없음',
+      artist: item.author || '알 수 없는 아티스트',
+      thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
+      durationText: formatSeconds(dur),
+      durationSec: dur,
+    });
+  }
+  return tracks;
+}
+
+async function searchWebParallel(query) {
+  const encoded = encodeURIComponent(query);
+
+  const tasks = [
+    ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
+      const res = await fetch(`${baseUrl}/search?q=${encoded}&filter=videos`, { signal });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return normalizePipedItems(data?.items);
+    }),
+    ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
+      const res = await fetch(`${baseUrl}/api/v1/search?q=${encoded}&type=video`, { signal });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return normalizeInvidiousItems(data);
+    }),
+  ];
+
+  return raceFirstSuccess(tasks, WEB_RACE_TIMEOUT_MS);
 }
 
 function getWebFallbackTracks(query) {
@@ -28,55 +182,23 @@ function getWebFallbackTracks(query) {
   }));
 }
 
-async function searchViaPiped(query) {
-  for (const baseUrl of PIPED_INSTANCES) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    try {
-      const res = await fetch(
-        `${baseUrl}/search?q=${encodeURIComponent(query)}&filter=videos`,
-        { signal: controller.signal }
-      );
-      clearTimeout(timer);
-      if (!res.ok) continue;
-
-      const data = await res.json();
-      const items = Array.isArray(data?.items) ? data.items : [];
-      const tracks = [];
-      const seen = new Set();
-
-      for (const item of items) {
-        if (item.type !== 'stream' || !item.url || !item.duration || item.duration <= 0) continue;
-        const match = item.url.match(/[?&]v=([^&]+)/);
-        const videoID = match ? match[1] : null;
-        if (!videoID || seen.has(videoID)) continue;
-
-        seen.add(videoID);
-        tracks.push({
-          videoID,
-          title: item.title || '제목 없음',
-          artist: item.uploaderName || '알 수 없는 아티스트',
-          thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
-          durationText: formatSeconds(item.duration),
-        });
-      }
-
-      if (tracks.length > 0) return tracks;
-    } catch {
-      clearTimeout(timer);
-    }
-  }
-  return null;
-}
-
 export async function searchTracks(query) {
   const trimmed = (query || '').trim();
   if (!trimmed) return [];
 
-  // PC 웹 브라우저는 CORS가 허용된 Piped API로 실제 유튜브 검색 수행
+  const cacheKey = trimmed.toLowerCase();
+  if (searchCache.has(cacheKey)) {
+    return searchCache.get(cacheKey);
+  }
+
+  // PC 웹: Piped + Invidious 병렬 레이싱으로 가장 빠른 응답 즉시 채택
   if (Platform.OS === 'web') {
-    const webTracks = await searchViaPiped(trimmed);
-    return webTracks || getWebFallbackTracks(trimmed);
+    const webTracks = await searchWebParallel(trimmed);
+    if (webTracks && webTracks.length > 0) {
+      searchCache.set(cacheKey, webTracks);
+      return webTracks;
+    }
+    return getWebFallbackTracks(trimmed);
   }
 
   const controller = new AbortController();
@@ -140,6 +262,9 @@ export async function searchTracks(query) {
     }
 
     traverse(data);
+    if (tracks.length > 0) {
+      searchCache.set(cacheKey, tracks);
+    }
     return tracks;
   } catch (err) {
     if (err.name === 'AbortError') {
@@ -151,32 +276,186 @@ export async function searchTracks(query) {
   }
 }
 
+function filterRelatedCandidates(candidates, seedTrack, limit) {
+  const seen = new Set([seedTrack.videoID]);
+  const primary = [];
+  const secondary = [];
+
+  for (const item of candidates) {
+    if (!item?.videoID || seen.has(item.videoID)) continue;
+    seen.add(item.videoID);
+
+    const durSec = item.durationSec || parseDurationToSeconds(item.durationText);
+    // 20분 초과 영상(긴 팟캐스트·모음집)은 뒤로 밀어두고 일반 음악 트랙 우선
+    const isLong = durSec > 1200;
+    const sameTitle = isSameSong(seedTrack.title, item.title);
+
+    if (!sameTitle && !isLong) {
+      primary.push(item);
+    } else if (!sameTitle) {
+      secondary.push(item);
+    }
+  }
+
+  return [...primary, ...secondary].slice(0, limit);
+}
+
+// 현재 재생 곡 기반 유튜브 라디오/비슷한 추천곡 조회
+export async function getRelatedTracks(seedTrack, limit = 19) {
+  if (!seedTrack?.videoID || seedTrack.videoID.startsWith('offline_')) return [];
+
+  if (relatedCache.has(seedTrack.videoID)) {
+    return relatedCache.get(seedTrack.videoID).slice(0, limit);
+  }
+
+  let rawCandidates = null;
+
+  if (Platform.OS === 'web') {
+    const vid = encodeURIComponent(seedTrack.videoID);
+    const tasks = [
+      ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
+        const res = await fetch(`${baseUrl}/streams/${vid}`, { signal });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return normalizePipedItems(data?.relatedStreams);
+      }),
+      ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
+        const res = await fetch(`${baseUrl}/api/v1/videos/${vid}`, { signal });
+        if (!res.ok) return null;
+        const data = await res.json();
+        return normalizeInvidiousItems(data?.recommendedVideos);
+      }),
+    ];
+
+    rawCandidates = await raceFirstSuccess(tasks, 3500);
+  } else {
+    // 모바일: YouTube 공식 /youtubei/v1/next 라디오 믹스(RD{videoID}) + 관련 영상 직접 파싱
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 7000);
+    try {
+      const response = await fetch(NEXT_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept-Language': 'ko-KR,ko;q=0.9',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB',
+              clientVersion: '2.20260201.00.00',
+              hl: 'ko',
+              gl: 'KR',
+            },
+          },
+          videoId: seedTrack.videoID,
+          playlistId: `RD${seedTrack.videoID}`,
+        }),
+        signal: controller.signal,
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const mixTracks = [];
+        const compactTracks = [];
+
+        function traverse(node) {
+          if (!node || typeof node !== 'object') return;
+
+          if (node.playlistPanelVideoRenderer) {
+            const r = node.playlistPanelVideoRenderer;
+            const videoID = r.videoId;
+            const durationText = r.lengthText?.simpleText;
+            if (videoID && durationText) {
+              mixTracks.push({
+                videoID,
+                title: r.title?.simpleText || r.title?.runs?.[0]?.text || '제목 없음',
+                artist: r.shortBylineText?.runs?.[0]?.text || r.longBylineText?.runs?.[0]?.text || '알 수 없는 아티스트',
+                thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
+                durationText,
+              });
+            }
+            return;
+          }
+
+          if (node.compactVideoRenderer) {
+            const r = node.compactVideoRenderer;
+            const videoID = r.videoId;
+            const durationText = r.lengthText?.simpleText;
+            if (videoID && durationText) {
+              compactTracks.push({
+                videoID,
+                title: r.title?.simpleText || r.title?.runs?.[0]?.text || '제목 없음',
+                artist: r.shortBylineText?.runs?.[0]?.text || r.longBylineText?.runs?.[0]?.text || '알 수 없는 아티스트',
+                thumbnailURL: `https://i.ytimg.com/vi/${videoID}/hqdefault.jpg`,
+                durationText,
+              });
+            }
+            return;
+          }
+
+          if (Array.isArray(node)) {
+            node.forEach(traverse);
+          } else {
+            Object.values(node).forEach(traverse);
+          }
+        }
+
+        traverse(data);
+        rawCandidates = mixTracks.length >= 5 ? [...mixTracks, ...compactTracks] : [...compactTracks, ...mixTracks];
+      }
+    } catch {
+      rawCandidates = null;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  let filtered = rawCandidates ? filterRelatedCandidates(rawCandidates, seedTrack, limit) : [];
+
+  // 추천 API가 일시 실패한 경우 아티스트 기반 유사곡 검색으로 자동 폴백
+  if (filtered.length === 0 && seedTrack.artist) {
+    const cleanArtist = seedTrack.artist.replace(/ - Topic$/i, '').trim();
+    if (cleanArtist && cleanArtist !== '알 수 없는 아티스트') {
+      const fallbackSearch = await searchTracks(`${cleanArtist} songs`).catch(() => []);
+      filtered = filterRelatedCandidates(fallbackSearch, seedTrack, limit);
+    }
+  }
+
+  if (filtered.length > 0) {
+    relatedCache.set(seedTrack.videoID, filtered);
+  }
+  return filtered;
+}
+
 export async function getSearchSuggestions(query) {
   const trimmed = (query || '').trim();
   if (!trimmed) return [];
 
+  const cacheKey = trimmed.toLowerCase();
+  if (suggestCache.has(cacheKey)) {
+    return suggestCache.get(cacheKey);
+  }
+
   if (Platform.OS === 'web') {
-    for (const baseUrl of PIPED_INSTANCES) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
-      try {
-        const res = await fetch(
-          `${baseUrl}/suggestions?query=${encodeURIComponent(trimmed)}`,
-          { signal: controller.signal }
-        );
-        clearTimeout(timer);
-        if (!res.ok) continue;
-        const list = await res.json();
-        if (Array.isArray(list) && list.length > 0) return list.slice(0, 6);
-      } catch {
-        clearTimeout(timer);
-      }
+    const encoded = encodeURIComponent(trimmed);
+    const tasks = PIPED_INSTANCES.map((baseUrl) => async (signal) => {
+      const res = await fetch(`${baseUrl}/suggestions?query=${encoded}`, { signal });
+      if (!res.ok) return null;
+      const list = await res.json();
+      return Array.isArray(list) ? list.slice(0, 6) : null;
+    });
+
+    const result = await raceFirstSuccess(tasks, 1800);
+    if (result) {
+      suggestCache.set(cacheKey, result);
+      return result;
     }
     return [];
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), SUGGEST_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
 
   try {
     const res = await fetch(`${SUGGEST_ENDPOINT}${encodeURIComponent(trimmed)}`, {
@@ -184,7 +463,9 @@ export async function getSearchSuggestions(query) {
     });
     if (!res.ok) return [];
     const data = await res.json();
-    return Array.isArray(data?.[1]) ? data[1].slice(0, 6) : [];
+    const list = Array.isArray(data?.[1]) ? data[1].slice(0, 6) : [];
+    if (list.length > 0) suggestCache.set(cacheKey, list);
+    return list;
   } catch {
     return [];
   } finally {
