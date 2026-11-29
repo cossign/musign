@@ -4,6 +4,7 @@ const SAVED_TRACKS_KEY = '@mymusic_saved_tracks_v1';
 const PLAYLISTS_KEY = '@mymusic_playlists_v1';
 const RECENT_SEARCHES_KEY = '@mymusic_recent_searches_v1';
 const LAST_PLAYBACK_KEY = '@mymusic_last_playback_v1';
+const RECENTLY_PLAYED_KEY = '@mymusic_recently_played_v1';
 
 async function readJson(key, fallback) {
   try {
@@ -121,20 +122,35 @@ export async function clearRecentSearches() {
   return [];
 }
 
-// 4. 마지막 재생 세션 저장 및 복원
+// 4. 최근 들은 곡 (Quick Picks, 최대 20개)
+export async function getRecentlyPlayed() {
+  const list = await readJson(RECENTLY_PLAYED_KEY, []);
+  return Array.isArray(list) ? list.filter((t) => t && t.videoID) : [];
+}
+
+export async function addRecentlyPlayed(track) {
+  if (!track?.videoID) return getRecentlyPlayed();
+  const current = await getRecentlyPlayed();
+  const updated = [track, ...current.filter((t) => t.videoID !== track.videoID)].slice(0, 20);
+  await writeJson(RECENTLY_PLAYED_KEY, updated);
+  return updated;
+}
+
+// 5. 마지막 재생 세션 저장 및 복원
 export async function getLastPlaybackState() {
   const state = await readJson(LAST_PLAYBACK_KEY, null);
   if (!state || !state.track?.videoID) return null;
   return state;
 }
 
-export async function saveLastPlaybackState(track, queue, index) {
+export async function saveLastPlaybackState(track, queue, index, isAutoplay = false) {
   if (!track?.videoID) return;
   const trimmedQueue = Array.isArray(queue) ? queue.slice(0, 50) : [track];
   await writeJson(LAST_PLAYBACK_KEY, {
     track,
     queue: trimmedQueue,
     index: Math.min(Math.max(index || 0, 0), Math.max(trimmedQueue.length - 1, 0)),
+    isAutoplay: Boolean(isAutoplay),
     savedAt: Date.now(),
   });
 }

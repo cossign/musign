@@ -5,6 +5,7 @@ import {
   View,
   TextInput,
   FlatList,
+  ScrollView,
   TouchableOpacity,
   Image,
   ActivityIndicator,
@@ -16,7 +17,11 @@ import {
 } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { Ionicons } from '@expo/vector-icons';
-import { searchTracks, getSearchSuggestions, getRelatedTracks } from './src/services/youtubeService';
+import {
+  searchTracks,
+  getSearchSuggestions,
+  getRelatedTracks,
+} from './src/services/youtubeService';
 import {
   getSavedTracks,
   toggleSavedTrack,
@@ -28,6 +33,8 @@ import {
   addRecentSearch,
   removeRecentSearch,
   clearRecentSearches,
+  getRecentlyPlayed,
+  addRecentlyPlayed,
   getLastPlaybackState,
   saveLastPlaybackState,
 } from './src/services/storageService';
@@ -47,12 +54,14 @@ import PlaylistPickerModal from './src/components/PlaylistPickerModal';
 const IS_WEB = Platform.OS === 'web';
 const WebView = IS_WEB ? null : require('react-native-webview').WebView;
 const SILENCE_ASSET = require('./assets/silence.wav');
+const TARGET_UPCOMING_COUNT = 20;
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('search'); // 'search' | 'library' | 'playlists'
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState([]);
   const [recentSearches, setRecentSearches] = useState([]);
+  const [recentlyPlayed, setRecentlyPlayed] = useState([]);
   const [searchResults, setSearchResults] = useState([]);
   const [isSearching, setIsSearching] = useState(false);
 
@@ -76,6 +85,7 @@ export default function App() {
   const [durationSec, setDurationSec] = useState(1);
   const [repeatMode, setRepeatMode] = useState('all'); // 'off' | 'all' | 'one'
   const [isShuffle, setIsShuffle] = useState(false);
+  const [isAutoplay, setIsAutoplay] = useState(true);
   const [isFullPlayerOpen, setIsFullPlayerOpen] = useState(false);
   const [isLoadingRelated, setIsLoadingRelated] = useState(false);
 
@@ -89,12 +99,22 @@ export default function App() {
   const spaFallbackTimerRef = useRef(null);
   const loadWatchdogRef = useRef(null);
   const toastTimerRef = useRef(null);
+  const refillTimerRef = useRef(null);
+  const refillFallbackTimerRef = useRef(null);
   const watchdogRetriedRef = useRef(false);
   const seekLockUntilRef = useRef(0);
+
+  // 슬라이딩 무한 대기열 전용 refs
+  const playHistoryRef = useRef([]); // 이전 곡 복귀용 스택
+  const relatedPoolRef = useRef([]); // 추천곡 예비 버퍼 (네트워크 호출 최소화)
+  const seenRadioIdsRef = useRef(new Set()); // 이미 들었거나 스킵한 곡 중복 방지
+  const pendingRefillTrackIdRef = useRef(null); // 오디오 재생 시작 후 보충 트리거용
+  const isRefillingRef = useRef(false);
 
   const queueRef = useRef([]);
   const indexRef = useRef(0);
   const repeatRef = useRef('all');
+  const autoplayRef = useRef(true);
   const sleepModeRef = useRef('off');
   const currentTrackRef = useRef(null);
   const positionRef = useRef(0);
@@ -103,18 +123,18 @@ export default function App() {
   const endedLockRef = useRef(false);
   const skipNextSuggestRef = useRef(false);
 
-  // 콜백 최신 참조 유지 (Web 엔진 & 키보드 단축키용)
   const actionsRef = useRef({});
 
   useEffect(() => {
     queueRef.current = queue;
     indexRef.current = currentIndex;
     repeatRef.current = repeatMode;
+    autoplayRef.current = isAutoplay;
     sleepModeRef.current = sleepMode;
     currentTrackRef.current = currentTrack;
     positionRef.current = positionSec;
     durationRef.current = durationSec;
-  }, [queue, currentIndex, repeatMode, sleepMode, currentTrack, positionSec, durationSec]);
+  }, [queue, currentIndex, repeatMode, isAutoplay, sleepMode, currentTrack, positionSec, durationSec]);
 
   const showToast = useCallback((message) => {
     clearTimeout(toastTimerRef.current);
@@ -122,11 +142,19 @@ export default function App() {
     toastTimerRef.current = setTimeout(() => setToastText(''), 2200);
   }, []);
 
-  // O(1) 좋아요 여부 조회용 Set
   const savedIdSet = useMemo(
     () => new Set(savedTracks.map((t) => t.videoID)),
     [savedTracks]
   );
+
+  const markSeenRadioId = (videoID) => {
+    if (!videoID) return;
+    if (seenRadioIdsRef.current.size > 160) {
+      const oldest = Array.from(seenRadioIdsRef.current).slice(0, 60);
+      oldest.forEach((id) => seenRadioIdsRef.current.delete(id));
+    }
+    seenRadioIdsRef.current.add(videoID);
+  };
 
   // 1. 초기 오디오 세션 + 로컬 데이터/마지막 세션 복원
   useEffect(() => {
@@ -157,10 +185,11 @@ export default function App() {
         } catch {}
       }
 
-      const [saved, pls, recents, lastSession] = await Promise.all([
+      const [saved, pls, recents, played, lastSession] = await Promise.all([
         getSavedTracks(),
         getPlaylists(),
         getRecentSearches(),
+        getRecentlyPlayed(),
         getLastPlaybackState(),
       ]);
 
@@ -168,11 +197,13 @@ export default function App() {
       setSavedTracks(saved);
       setPlaylists(pls);
       setRecentSearches(recents);
+      setRecentlyPlayed(played);
 
       if (lastSession?.track) {
         setCurrentTrack(lastSession.track);
         setQueue(lastSession.queue || [lastSession.track]);
         setCurrentIndex(lastSession.index || 0);
+        setIsAutoplay(Boolean(lastSession.isAutoplay));
       }
     }
 
@@ -183,6 +214,8 @@ export default function App() {
       clearTimeout(spaFallbackTimerRef.current);
       clearTimeout(loadWatchdogRef.current);
       clearTimeout(toastTimerRef.current);
+      clearTimeout(refillTimerRef.current);
+      clearTimeout(refillFallbackTimerRef.current);
       try { keepAlivePlayerRef.current?.remove(); } catch {}
     };
   }, []);
@@ -223,6 +256,7 @@ export default function App() {
           setIsLoadingAudio(false);
           setIsPlaying(true);
           if (duration > 1) setDurationSec(duration);
+          actionsRef.current.onPlaybackStarted?.();
         } else if (state === 2) {
           setIsPlaying(false);
         } else if (state === 0) {
@@ -334,6 +368,150 @@ export default function App() {
     clearTimeout(loadWatchdogRef.current);
   };
 
+  const cancelScheduledRefill = () => {
+    clearTimeout(refillTimerRef.current);
+    clearTimeout(refillFallbackTimerRef.current);
+    pendingRefillTrackIdRef.current = null;
+  };
+
+  // 슬라이딩 대기열 보충 (항상 TARGET_UPCOMING_COUNT = 20곡 유지, 재생 로딩에 간섭 없이 후순위 실행)
+  const refillSlidingQueue = useCallback(async ({ forceReset = false, silent = true } = {}) => {
+    if (!autoplayRef.current && !forceReset) return;
+    if (isRefillingRef.current) return;
+
+    const current = currentTrackRef.current;
+    if (!current?.videoID) return;
+
+    let baseQueue = forceReset ? [current] : [...queueRef.current];
+    if (baseQueue.length === 0) baseQueue = [current];
+
+    const upcomingCount = Math.max(baseQueue.length - 1, 0);
+    let needed = TARGET_UPCOMING_COUNT - upcomingCount;
+    if (needed <= 0 && !forceReset) return;
+
+    isRefillingRef.current = true;
+    setIsLoadingRelated(true);
+
+    try {
+      const existingIds = new Set(baseQueue.map((t) => t.videoID));
+      const excludeIds = new Set([...seenRadioIdsRef.current, ...existingIds]);
+      const additions = [];
+
+      // 1단계: 메모리 추천 버퍼(relatedPool)에서 네트워크 요청 없이 즉시 꺼내 채우기
+      if (!forceReset && relatedPoolRef.current.length > 0) {
+        const remainingPool = [];
+        for (const candidate of relatedPoolRef.current) {
+          if (additions.length < needed && !excludeIds.has(candidate.videoID)) {
+            additions.push(candidate);
+            excludeIds.add(candidate.videoID);
+          } else if (!excludeIds.has(candidate.videoID)) {
+            remainingPool.push(candidate);
+          }
+        }
+        relatedPoolRef.current = remainingPool;
+      } else if (forceReset) {
+        relatedPoolRef.current = [];
+      }
+
+      // 2단계: 부족한 개수만큼 대기열 끝 곡(또는 현재 곡) 기준으로 새 추천곡 비동기 조회
+      if (additions.length < needed) {
+        const seedTrack =
+          !forceReset && baseQueue.length > 1
+            ? baseQueue[baseQueue.length - 1]
+            : current;
+
+        const fetched = await getRelatedTracks(seedTrack, 28, excludeIds);
+        // 조회하는 동안 모드가 꺼졌거나 곡이 바뀌어 강제 리셋 대상이 달라졌으면 중단
+        if (!autoplayRef.current && !forceReset) return;
+        if (forceReset && currentTrackRef.current?.videoID !== current.videoID) return;
+
+        // 최신 queueRef 기준으로 다시 중복 체크 후 반영
+        const latestBase = forceReset ? [current] : [...queueRef.current];
+        const latestIds = new Set(latestBase.map((t) => t.videoID));
+        const stillNeeded = Math.max(TARGET_UPCOMING_COUNT - Math.max(latestBase.length - 1, 0), 0);
+
+        const freshAdditions = [];
+        for (const t of additions) {
+          if (!latestIds.has(t.videoID) && freshAdditions.length < stillNeeded) {
+            freshAdditions.push(t);
+            latestIds.add(t.videoID);
+          }
+        }
+
+        const overflowPool = [];
+        for (const t of fetched) {
+          if (latestIds.has(t.videoID)) continue;
+          if (freshAdditions.length < stillNeeded) {
+            freshAdditions.push(t);
+            latestIds.add(t.videoID);
+          } else {
+            overflowPool.push(t);
+          }
+        }
+
+        if (overflowPool.length > 0) {
+          relatedPoolRef.current = [...relatedPoolRef.current, ...overflowPool].slice(0, 30);
+        }
+
+        if (freshAdditions.length > 0 || forceReset) {
+          const nextQueue = [...latestBase, ...freshAdditions];
+          queueRef.current = nextQueue;
+          indexRef.current = 0;
+          setQueue(nextQueue);
+          setCurrentIndex(0);
+          saveLastPlaybackState(latestBase[0], nextQueue, 0, true);
+          if (!silent) showToast(`추천곡 ${Math.max(nextQueue.length - 1, 0)}곡으로 대기열을 채웠습니다`);
+        } else if (!silent) {
+          showToast('새로운 추천곡을 불러오지 못했습니다');
+        }
+      } else {
+        // 버퍼만으로 20곡 충족 완료 (네트워크 요청 0회)
+        const nextQueue = [...baseQueue, ...additions];
+        queueRef.current = nextQueue;
+        indexRef.current = 0;
+        setQueue(nextQueue);
+        setCurrentIndex(0);
+        saveLastPlaybackState(baseQueue[0], nextQueue, 0, true);
+      }
+    } catch {
+      if (!silent) showToast('추천곡을 불러오지 못했습니다');
+    } finally {
+      isRefillingRef.current = false;
+      setIsLoadingRelated(false);
+    }
+  }, [showToast]);
+
+  // 오디오 재생이 실제로 시작된 직후에 대기열 보충 실행 (재생 로딩 최우선 보장)
+  const onPlaybackStarted = () => {
+    const activeId = currentTrackRef.current?.videoID;
+    if (!activeId || pendingRefillTrackIdRef.current !== activeId) return;
+
+    pendingRefillTrackIdRef.current = null;
+    clearTimeout(refillFallbackTimerRef.current);
+    clearTimeout(refillTimerRef.current);
+
+    refillTimerRef.current = setTimeout(() => {
+      refillSlidingQueue({ forceReset: false, silent: true });
+    }, 500);
+  };
+
+  const scheduleRefillAfterPlayback = (trackId) => {
+    cancelScheduledRefill();
+    if (!autoplayRef.current) return;
+
+    const upcomingCount = Math.max(queueRef.current.length - 1, 0);
+    if (upcomingCount >= TARGET_UPCOMING_COUNT) return;
+
+    pendingRefillTrackIdRef.current = trackId;
+    // 혹시 일시정지 상태이거나 로딩이 길어져도 3.8초 뒤에는 안전하게 보충 수행
+    refillFallbackTimerRef.current = setTimeout(() => {
+      if (pendingRefillTrackIdRef.current === trackId) {
+        pendingRefillTrackIdRef.current = null;
+        refillSlidingQueue({ forceReset: false, silent: true });
+      }
+    }, 3800);
+  };
+
   const startLoadWatchdog = (track) => {
     clearTimeout(loadWatchdogRef.current);
     loadWatchdogRef.current = setTimeout(() => {
@@ -357,8 +535,16 @@ export default function App() {
     watchdogRetriedRef.current = false;
     seekLockUntilRef.current = 0;
 
+    markSeenRadioId(track.videoID);
     setCurrentTrack(track);
-    saveLastPlaybackState(track, queueRef.current, indexRef.current);
+    currentTrackRef.current = track;
+
+    // 최근 들은 곡 저장 & 마지막 세션 저장
+    addRecentlyPlayed(track).then(setRecentlyPlayed);
+    saveLastPlaybackState(track, queueRef.current, indexRef.current, autoplayRef.current);
+
+    // 대기열 보충은 오디오 로딩이 끝난 뒤 실행되도록 예약만 걸어둠
+    scheduleRefillAfterPlayback(track.videoID);
 
     if (IS_WEB) {
       setIsLoadingAudio(true);
@@ -409,6 +595,29 @@ export default function App() {
     setWebViewUrl(`https://m.youtube.com/watch?v=${track.videoID}`);
   };
 
+  // 슬라이딩 모드에서 대기열의 특정 인덱스(1번, 5번 등)로 점프할 때 앞선 곡들을 제거하고 재생
+  const jumpInSlidingQueue = (targetIdx) => {
+    const q = queueRef.current;
+    if (targetIdx <= 0 || targetIdx >= q.length) return;
+
+    // 직전 재생 곡은 이전 곡 버튼(◀◀)으로 돌아갈 수 있도록 히스토리에 보관
+    if (q[0]) {
+      playHistoryRef.current = [...playHistoryRef.current, q[0]].slice(-30);
+    }
+    // 건너뛴 중간 곡들(1 ~ targetIdx-1)도 중복 추천되지 않도록 기록
+    for (let i = 1; i < targetIdx; i += 1) {
+      markSeenRadioId(q[i]?.videoID);
+    }
+
+    // 선택한 곡이 0번(지금 재생 중)이 되고, 나머지 곡들이 1번부터 당겨짐 (예: 5번 선택 시 5곡 제거 -> 15곡 남음 -> 재생 시작 후 5곡 자동 보충)
+    const nextQueue = q.slice(targetIdx);
+    queueRef.current = nextQueue;
+    indexRef.current = 0;
+    setQueue(nextQueue);
+    setCurrentIndex(0);
+    loadAndPlay(nextQueue[0]);
+  };
+
   const handleSearch = async (overrideTerm) => {
     const target = (typeof overrideTerm === 'string' ? overrideTerm : query).trim();
     if (!target) return;
@@ -434,6 +643,7 @@ export default function App() {
     }
   };
 
+  // 보관함/플레이리스트 재생: 원본 순서 보존 (무한 추천 기본 OFF)
   const playTrackFromList = useCallback((track, list, shuffleStart = false) => {
     let targetQueue = [...list];
     let targetIdx = targetQueue.findIndex((t) => t.videoID === track.videoID);
@@ -446,6 +656,8 @@ export default function App() {
       setIsShuffle(true);
     }
 
+    autoplayRef.current = false;
+    setIsAutoplay(false);
     queueRef.current = targetQueue;
     indexRef.current = targetIdx;
     setQueue(targetQueue);
@@ -453,73 +665,42 @@ export default function App() {
     loadAndPlay(targetQueue[targetIdx]);
   }, []);
 
-  const fillQueueWithRelated = useCallback(
-    async (seedTrack, { replaceExisting = true, silent = false } = {}) => {
-      if (!seedTrack?.videoID) return;
-      setIsLoadingRelated(true);
-      try {
-        const related = await getRelatedTracks(seedTrack, 19);
-        if (currentTrackRef.current?.videoID !== seedTrack.videoID) return;
+  // 검색/최근 재생 클릭: 무한 추천 ON + 즉시 재생 시작 -> 재생 시작 후 20곡 추천 채우기
+  const playTrackWithRadio = useCallback((track) => {
+    if (currentTrackRef.current && currentTrackRef.current.videoID !== track.videoID) {
+      playHistoryRef.current = [...playHistoryRef.current, currentTrackRef.current].slice(-30);
+    }
+    relatedPoolRef.current = [];
+    autoplayRef.current = true;
+    setIsAutoplay(true);
+    setIsShuffle(false);
 
-        if (related.length > 0) {
-          let nextQueue;
-          let nextIndex = 0;
-
-          if (replaceExisting) {
-            nextQueue = [seedTrack, ...related];
-            nextIndex = 0;
-          } else {
-            const existing = queueRef.current;
-            const seen = new Set(existing.map((t) => t.videoID));
-            const uniqueRelated = related.filter((t) => !seen.has(t.videoID));
-            nextQueue = [...existing, ...uniqueRelated];
-            nextIndex = indexRef.current;
-          }
-
-          queueRef.current = nextQueue;
-          indexRef.current = nextIndex;
-          setQueue(nextQueue);
-          setCurrentIndex(nextIndex);
-          saveLastPlaybackState(seedTrack, nextQueue, nextIndex);
-          if (!silent) showToast(`추천곡 ${related.length}곡으로 대기열을 채웠습니다`);
-        } else if (!silent) {
-          showToast('추천곡을 불러오지 못했습니다');
-        }
-      } catch {
-        if (!silent) showToast('추천곡을 불러오지 못했습니다');
-      } finally {
-        setIsLoadingRelated(false);
-      }
-    },
-    [showToast]
-  );
-
-  const playTrackFromSearch = useCallback(
-    (track) => {
-      const initialQueue = [track];
-      queueRef.current = initialQueue;
-      indexRef.current = 0;
-      setQueue(initialQueue);
-      setCurrentIndex(0);
-      setIsShuffle(false);
-      loadAndPlay(track);
-      // 재생은 지연 없이 바로 시작하고, 비슷한 추천곡을 백그라운드에서 대기열에 자동 채움
-      fillQueueWithRelated(track, { replaceExisting: false, silent: true });
-    },
-    [fillQueueWithRelated]
-  );
+    const initialQueue = [track];
+    queueRef.current = initialQueue;
+    indexRef.current = 0;
+    setQueue(initialQueue);
+    setCurrentIndex(0);
+    loadAndPlay(track);
+  }, []);
 
   const addPlayNext = useCallback((track) => {
     if (!currentTrackRef.current) {
-      playTrackFromList(track, [track]);
+      playTrackWithRadio(track);
       return;
     }
     const nextQueue = [...queueRef.current];
-    nextQueue.splice(indexRef.current + 1, 0, track);
+    const insertPos = indexRef.current + 1;
+    // 이미 대기열에 있으면 중복 제거 후 바로 다음 위치로 이동
+    const existingIdx = nextQueue.findIndex(
+      (t, idx) => idx > indexRef.current && t.videoID === track.videoID
+    );
+    if (existingIdx >= 0) nextQueue.splice(existingIdx, 1);
+    nextQueue.splice(insertPos, 0, track);
+
     queueRef.current = nextQueue;
     setQueue(nextQueue);
     showToast('다음 곡으로 예약됨');
-  }, [playTrackFromList, showToast]);
+  }, [playTrackWithRadio, showToast]);
 
   const handleTrackEnd = () => {
     if (sleepModeRef.current === 'endOfTrack') {
@@ -532,7 +713,7 @@ export default function App() {
     const idx = indexRef.current;
     const mode = repeatRef.current;
 
-    if (mode === 'one' || (mode === 'all' && q.length <= 1)) {
+    if (mode === 'one') {
       endedLockRef.current = false;
       if (IS_WEB) {
         webSeek(0);
@@ -550,12 +731,25 @@ export default function App() {
       return;
     }
 
+    // 슬라이딩 무한 대기열 모드: 1번 곡을 재생하고 앞 곡을 제거 + 끝에 1곡 자동 보충
+    if (autoplayRef.current) {
+      if (q.length > 1) {
+        jumpInSlidingQueue(1);
+      } else {
+        refillSlidingQueue({ forceReset: false, silent: true }).then(() => {
+          if (queueRef.current.length > 1) jumpInSlidingQueue(1);
+          else pausePlayback();
+        });
+      }
+      return;
+    }
+
     if (idx + 1 < q.length) {
       const nextIdx = idx + 1;
       indexRef.current = nextIdx;
       setCurrentIndex(nextIdx);
       loadAndPlay(q[nextIdx]);
-    } else if (mode === 'all' && q.length > 1) {
+    } else if (mode === 'all' && q.length > 0) {
       indexRef.current = 0;
       setCurrentIndex(0);
       loadAndPlay(q[0]);
@@ -598,6 +792,17 @@ export default function App() {
   const playNext = () => {
     const q = queueRef.current;
     if (q.length === 0) return;
+
+    if (autoplayRef.current) {
+      if (q.length > 1) {
+        jumpInSlidingQueue(1);
+      } else {
+        showToast('추천곡을 불러오는 중입니다');
+        refillSlidingQueue({ forceReset: false, silent: true });
+      }
+      return;
+    }
+
     const nextIdx = (indexRef.current + 1) % q.length;
     indexRef.current = nextIdx;
     setCurrentIndex(nextIdx);
@@ -611,6 +816,24 @@ export default function App() {
       handleSeek(0);
       return;
     }
+
+    if (autoplayRef.current) {
+      const history = playHistoryRef.current;
+      if (history.length > 0) {
+        const prevTrack = history[history.length - 1];
+        playHistoryRef.current = history.slice(0, -1);
+        const nextQueue = [prevTrack, ...q].slice(0, TARGET_UPCOMING_COUNT + 1);
+        queueRef.current = nextQueue;
+        indexRef.current = 0;
+        setQueue(nextQueue);
+        setCurrentIndex(0);
+        loadAndPlay(prevTrack);
+      } else {
+        handleSeek(0);
+      }
+      return;
+    }
+
     const prevIdx = (indexRef.current - 1 + q.length) % q.length;
     indexRef.current = prevIdx;
     setCurrentIndex(prevIdx);
@@ -635,6 +858,7 @@ export default function App() {
     togglePlayPause,
     handleSeek,
     pausePlayback,
+    onPlaybackStarted,
   };
 
   const handleCycleRepeat = () => {
@@ -655,6 +879,69 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleToggleAutoplay = () => {
+    const next = !autoplayRef.current;
+    autoplayRef.current = next;
+    setIsAutoplay(next);
+
+    if (next && currentTrackRef.current) {
+      // 슬라이딩 모드로 전환: 현재 재생 곡을 0번으로 정렬하고 20곡 미만이면 보충
+      const upcoming = queueRef.current.slice(indexRef.current + 1);
+      const normalized = [currentTrackRef.current, ...upcoming].slice(0, TARGET_UPCOMING_COUNT + 1);
+      queueRef.current = normalized;
+      indexRef.current = 0;
+      setQueue(normalized);
+      setCurrentIndex(0);
+      showToast('무한 추천 대기열(20곡) 켜짐');
+      if (upcoming.length < TARGET_UPCOMING_COUNT) {
+        refillSlidingQueue({ forceReset: false, silent: true });
+      }
+    } else {
+      cancelScheduledRefill();
+      showToast('무한 추천 꺼짐');
+    }
+  };
+
+  const handleSelectQueueIndex = (idx) => {
+    if (autoplayRef.current) {
+      if (idx > 0) jumpInSlidingQueue(idx);
+      return;
+    }
+    indexRef.current = idx;
+    setCurrentIndex(idx);
+    loadAndPlay(queueRef.current[idx]);
+  };
+
+  const handleRemoveQueueIndex = (idx) => {
+    const removed = queueRef.current[idx];
+    if (removed) markSeenRadioId(removed.videoID);
+
+    const nextQ = queueRef.current.filter((_, i) => i !== idx);
+    const nextIdx = idx < indexRef.current ? indexRef.current - 1 : indexRef.current;
+    queueRef.current = nextQ;
+    indexRef.current = nextIdx;
+    setQueue(nextQ);
+    setCurrentIndex(nextIdx);
+
+    if (autoplayRef.current && Math.max(nextQ.length - 1, 0) < TARGET_UPCOMING_COUNT) {
+      clearTimeout(refillTimerRef.current);
+      refillTimerRef.current = setTimeout(() => {
+        refillSlidingQueue({ forceReset: false, silent: true });
+      }, 400);
+    }
+  };
+
+  const handleMoveQueueToNext = (idx) => {
+    const targetPos = indexRef.current + 1;
+    if (idx <= targetPos || idx >= queueRef.current.length) return;
+    const nextQ = [...queueRef.current];
+    const [picked] = nextQ.splice(idx, 1);
+    nextQ.splice(targetPos, 0, picked);
+    queueRef.current = nextQ;
+    setQueue(nextQ);
+    showToast('바로 다음 곡으로 이동됨');
   };
 
   const handleSetSleepTimer = (mode, minutes) => {
@@ -719,6 +1006,7 @@ export default function App() {
         if (msg.playing) {
           clearTimeout(loadWatchdogRef.current);
           setIsLoadingAudio(false);
+          actionsRef.current.onPlaybackStarted?.();
         }
         setIsAdPlaying(false);
         setIsPlaying(msg.playing);
@@ -816,7 +1104,7 @@ export default function App() {
           isSaved={savedIdSet.has(item.videoID)}
           playlistContextId={playlistContextId}
           onPress={(t) =>
-            isSearchList ? playTrackFromSearch(t) : playTrackFromList(t, data)
+            isSearchList ? playTrackWithRadio(t) : playTrackFromList(t, data)
           }
           onLongPress={addPlayNext}
           onActionPress={handleTrackAction}
@@ -903,7 +1191,7 @@ export default function App() {
             )}
           </View>
 
-          {/* 탭 1: 검색 */}
+          {/* 탭 1: 검색 & 최근 들은 곡 */}
           {activeTab === 'search' && (
             <View style={styles.content}>
               <View style={styles.searchBar}>
@@ -927,6 +1215,7 @@ export default function App() {
                     onPress={() => {
                       setQuery('');
                       setSuggestions([]);
+                      setSearchResults([]);
                     }}
                     style={styles.clearSearchBtn}
                   >
@@ -956,43 +1245,84 @@ export default function App() {
                 </View>
               )}
 
-              {!query && searchResults.length === 0 && recentSearches.length > 0 && (
-                <View style={styles.recentSection}>
-                  <View style={styles.recentHeader}>
-                    <Text style={styles.recentTitle}>최근 검색</Text>
-                    <TouchableOpacity
-                      onPress={async () => setRecentSearches(await clearRecentSearches())}
-                    >
-                      <Text style={styles.clearText}>지우기</Text>
-                    </TouchableOpacity>
-                  </View>
-                  <View style={styles.chipWrap}>
-                    {recentSearches.map((term) => (
-                      <View key={term} style={styles.chip}>
-                        <TouchableOpacity onPress={() => handleSearch(term)}>
-                          <Text style={styles.chipText}>{term}</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={{ marginLeft: 6 }}
-                          onPress={async () => setRecentSearches(await removeRecentSearch(term))}
-                        >
-                          <Ionicons name="close" size={13} color="#8E8E93" />
-                        </TouchableOpacity>
-                      </View>
-                    ))}
-                  </View>
-                </View>
-              )}
-
               {isSearching ? (
                 <ActivityIndicator size="large" color="#FF2D55" style={{ marginTop: 48 }} />
-              ) : searchResults.length === 0 && !query && recentSearches.length === 0 ? (
-                <View style={styles.emptyBox}>
-                  <Ionicons name="musical-notes-outline" size={44} color="#3A3A3C" />
-                  <Text style={styles.emptyText}>듣고 싶은 곡이나 아티스트를 검색해 보세요</Text>
-                </View>
-              ) : (
+              ) : searchResults.length > 0 ? (
                 renderTrackList(searchResults, null, true)
+              ) : (
+                <ScrollView
+                  showsVerticalScrollIndicator={false}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ paddingBottom: currentTrack ? 170 : 100 }}
+                >
+                  {/* 최근 검색어 */}
+                  {recentSearches.length > 0 && (
+                    <View style={styles.recentSection}>
+                      <View style={styles.recentHeader}>
+                        <Text style={styles.sectionLabel}>최근 검색</Text>
+                        <TouchableOpacity
+                          onPress={async () => setRecentSearches(await clearRecentSearches())}
+                        >
+                          <Text style={styles.clearText}>지우기</Text>
+                        </TouchableOpacity>
+                      </View>
+                      <View style={styles.chipWrap}>
+                        {recentSearches.map((term) => (
+                          <View key={term} style={styles.chip}>
+                            <TouchableOpacity onPress={() => handleSearch(term)}>
+                              <Text style={styles.chipText}>{term}</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              style={{ marginLeft: 6 }}
+                              onPress={async () => setRecentSearches(await removeRecentSearch(term))}
+                            >
+                              <Ionicons name="close" size={13} color="#8E8E93" />
+                            </TouchableOpacity>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+
+                  {/* 최근 들은 곡 (Spotify / YouTube Music Quick Picks) */}
+                  {recentlyPlayed.length > 0 && (
+                    <View style={styles.quickPickSection}>
+                      <Text style={styles.sectionLabel}>다시 듣기</Text>
+                      <ScrollView
+                        horizontal
+                        showsHorizontalScrollIndicator={false}
+                        contentContainerStyle={{ gap: 12, paddingTop: 10 }}
+                      >
+                        {recentlyPlayed.slice(0, 12).map((item) => (
+                          <TouchableOpacity
+                            key={item.videoID}
+                            style={styles.quickCard}
+                            activeOpacity={0.8}
+                            onPress={() => playTrackWithRadio(item)}
+                            onLongPress={() => addPlayNext(item)}
+                          >
+                            <View style={styles.quickThumbFrame}>
+                              <Image source={{ uri: item.thumbnailURL }} style={styles.quickThumbImg} />
+                            </View>
+                            <Text style={styles.quickTitle} numberOfLines={1}>
+                              {item.title}
+                            </Text>
+                            <Text style={styles.quickArtist} numberOfLines={1}>
+                              {item.artist}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </ScrollView>
+                    </View>
+                  )}
+
+                  {recentSearches.length === 0 && recentlyPlayed.length === 0 && (
+                    <View style={styles.emptyBox}>
+                      <Ionicons name="musical-notes-outline" size={44} color="#3A3A3C" />
+                      <Text style={styles.emptyText}>듣고 싶은 곡이나 아티스트를 검색해 보세요</Text>
+                    </View>
+                  )}
+                </ScrollView>
               )}
             </View>
           )}
@@ -1242,31 +1572,24 @@ export default function App() {
           durationSec={durationSec}
           repeatMode={repeatMode}
           isShuffle={isShuffle}
+          isAutoplay={isAutoplay}
           queue={queue}
           currentIndex={currentIndex}
           isSaved={currentTrack ? savedIdSet.has(currentTrack.videoID) : false}
           sleepTimerLabel={sleepTimerLabel}
+          isLoadingRelated={isLoadingRelated}
           onTogglePlayPause={togglePlayPause}
           onPlayNext={playNext}
           onPlayPrev={playPrev}
           onSeek={handleSeek}
           onCycleRepeat={handleCycleRepeat}
           onToggleShuffle={handleToggleShuffle}
+          onToggleAutoplay={handleToggleAutoplay}
           onToggleSave={handleToggleSave}
           onOpenPlaylistPicker={(t) => setPickerTrack(t)}
-          onSelectQueueIndex={(idx) => {
-            indexRef.current = idx;
-            setCurrentIndex(idx);
-            loadAndPlay(queue[idx]);
-          }}
-          onRemoveQueueIndex={(idx) => {
-            const nextQ = queue.filter((_, i) => i !== idx);
-            const nextIdx = idx < currentIndex ? currentIndex - 1 : currentIndex;
-            queueRef.current = nextQ;
-            indexRef.current = nextIdx;
-            setQueue(nextQ);
-            setCurrentIndex(nextIdx);
-          }}
+          onSelectQueueIndex={handleSelectQueueIndex}
+          onRemoveQueueIndex={handleRemoveQueueIndex}
+          onMoveQueueToNext={handleMoveQueueToNext}
           onSetSleepTimer={handleSetSleepTimer}
           onReloadEngine={() => {
             if (currentTrack) {
@@ -1274,11 +1597,11 @@ export default function App() {
               showToast('오디오를 다시 연결합니다');
             }
           }}
-          isLoadingRelated={isLoadingRelated}
-          onFillRelated={() =>
-            currentTrack &&
-            fillQueueWithRelated(currentTrack, { replaceExisting: true, silent: false })
-          }
+          onFillRelated={() => {
+            autoplayRef.current = true;
+            setIsAutoplay(true);
+            refillSlidingQueue({ forceReset: true, silent: false });
+          }}
         />
 
         <PlaylistPickerModal
@@ -1366,9 +1689,7 @@ const styles = StyleSheet.create({
     marginLeft: 8,
     ...(IS_WEB ? { outlineStyle: 'none' } : {}),
   },
-  clearSearchBtn: {
-    padding: 6,
-  },
+  clearSearchBtn: { padding: 6 },
   searchSubmitBtn: {
     width: 32,
     height: 32,
@@ -1393,14 +1714,14 @@ const styles = StyleSheet.create({
     borderBottomColor: '#27272A',
   },
   suggestText: { color: '#E4E4E7', fontSize: 14, flex: 1 },
-  recentSection: { marginTop: 6, marginBottom: 14, paddingHorizontal: 4 },
+  recentSection: { marginTop: 6, marginBottom: 18, paddingHorizontal: 4 },
   recentHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 10,
   },
-  recentTitle: { color: '#8E8E93', fontSize: 13, fontWeight: '600' },
+  sectionLabel: { color: '#A1A1AA', fontSize: 14, fontWeight: '700' },
   clearText: { color: '#FF2D55', fontSize: 12, fontWeight: '600' },
   chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   chip: {
@@ -1412,6 +1733,32 @@ const styles = StyleSheet.create({
     borderRadius: 18,
   },
   chipText: { color: '#E4E4E7', fontSize: 13 },
+  quickPickSection: { marginTop: 4, marginBottom: 16, paddingHorizontal: 4 },
+  quickCard: { width: 124 },
+  quickThumbFrame: {
+    width: 124,
+    height: 124,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: '#18181B',
+  },
+  quickThumbImg: {
+    width: '100%',
+    height: '100%',
+    resizeMode: 'cover',
+    transform: [{ scale: 1.36 }],
+  },
+  quickTitle: {
+    color: '#F4F4F5',
+    fontSize: 13,
+    fontWeight: '600',
+    marginTop: 7,
+  },
+  quickArtist: {
+    color: '#71717A',
+    fontSize: 12,
+    marginTop: 2,
+  },
   libraryActions: { flexDirection: 'row', gap: 10, marginBottom: 12, paddingHorizontal: 2 },
   playAllBtn: {
     flex: 1,
@@ -1480,7 +1827,7 @@ const styles = StyleSheet.create({
   playlistName: { color: '#FFFFFF', fontSize: 16, fontWeight: '600' },
   playlistCount: { color: '#8E8E93', fontSize: 13, marginTop: 3 },
   iconBtn: { padding: 8 },
-  emptyBox: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingBottom: 80 },
+  emptyBox: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 90 },
   emptyText: { color: '#6E6E73', marginTop: 12, fontSize: 14, textAlign: 'center' },
   toastWrap: {
     position: 'absolute',
