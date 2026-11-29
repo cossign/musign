@@ -5,7 +5,6 @@ import {
   Text,
   Image,
   TouchableOpacity,
-  FlatList,
   ScrollView,
   TextInput,
   ActivityIndicator,
@@ -15,6 +14,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import SeekBar from './SeekBar';
+import MarqueeText from './MarqueeText';
 import { fetchLyrics } from '../services/lyricsService';
 
 const IS_WEB = Platform.OS === 'web';
@@ -39,8 +39,8 @@ export default function FullPlayerModal({
   repeatMode,
   isShuffle,
   isAutoplay,
-  queue,
-  currentIndex,
+  manualQueue,
+  autoQueue,
   isSaved,
   sleepTimerLabel,
   isLoadingRelated,
@@ -53,9 +53,13 @@ export default function FullPlayerModal({
   onToggleAutoplay,
   onToggleSave,
   onOpenPlaylistPicker,
-  onSelectQueueIndex,
-  onRemoveQueueIndex,
-  onMoveQueueToNext,
+  onSelectManualIndex,
+  onRemoveManualIndex,
+  onMoveManualUp,
+  onClearManualQueue,
+  onSelectAutoIndex,
+  onRemoveAutoIndex,
+  onPromoteAutoToManual,
   onSetSleepTimer,
   onReloadEngine,
   onFillRelated,
@@ -87,7 +91,6 @@ export default function FullPlayerModal({
     if (!visible) setSubView('player');
   }, [visible]);
 
-  // 가사 뷰가 열리거나 곡이 바뀔 때만 가사 조회 (재생 로딩에 영향 없음)
   useEffect(() => {
     if (!visible || subView !== 'lyrics' || !currentTrack?.videoID) return;
     let active = true;
@@ -124,7 +127,6 @@ export default function FullPlayerModal({
     setLyricsState({ loading: false, ...res });
   };
 
-  // 현재 재생 시간에 맞는 싱크 가사 라인 인덱스 계산
   const activeLyricIndex = useMemo(() => {
     if (!lyricsState.synced || lyricsState.lines.length === 0) return -1;
     let idx = -1;
@@ -138,7 +140,6 @@ export default function FullPlayerModal({
     return idx;
   }, [lyricsState.synced, lyricsState.lines, positionSec]);
 
-  // 현재 가사 소절로 부드럽게 자동 스크롤
   useEffect(() => {
     if (subView !== 'lyrics' || activeLyricIndex < 0) return;
     if (Date.now() < userScrollingUntilRef.current) return;
@@ -149,24 +150,7 @@ export default function FullPlayerModal({
   }, [activeLyricIndex, subView]);
 
   const repeatBadge = repeatMode === 'one' ? '1' : repeatMode === 'all' ? 'ALL' : null;
-
-  // 대기열 표시용: 무한 추천 모드에서는 '다음 곡들(1번~20번)'을 깔끔하게 번호 매겨 표시
-  const upcomingEntries = useMemo(() => {
-    if (isAutoplay) {
-      return queue.slice(1).map((item, i) => ({
-        item,
-        actualIndex: i + 1,
-        displayNum: i + 1,
-      }));
-    }
-    return queue.map((item, i) => ({
-      item,
-      actualIndex: i,
-      displayNum: i + 1,
-    }));
-  }, [queue, isAutoplay]);
-
-  const upcomingCount = isAutoplay ? Math.max(queue.length - 1, 0) : queue.length;
+  const totalUpcomingCount = manualQueue.length + autoQueue.length;
 
   return (
     <Modal
@@ -294,7 +278,6 @@ export default function FullPlayerModal({
                 </ScrollView>
               )}
 
-              {/* 가사 보면서 바로 일시정지/넘기기 미니 컨트롤 */}
               <View style={styles.miniLyricFooter}>
                 <TouchableOpacity onPress={onPlayPrev} style={styles.footerCtrlBtn}>
                   <Ionicons name="play-skip-back" size={24} color="#FFF" />
@@ -313,123 +296,172 @@ export default function FullPlayerModal({
               </View>
             </View>
           ) : subView === 'queue' ? (
-            /* 대기열 뷰 (지금 재생 중 + 다음 대기열 20곡 슬라이딩) */
+            /* 스포티파이식 3단 분리 대기열 뷰 */
             <View style={styles.subContainer}>
               <View style={styles.subHeader}>
-                <Text style={styles.subTitle}>
-                  {isAutoplay ? `다음 대기열 · ${upcomingCount}곡` : `재생 대기열 · ${queue.length}곡`}
-                </Text>
+                <Text style={styles.subTitle}>재생 대기열</Text>
                 <TouchableOpacity onPress={() => setSubView('player')}>
                   <Text style={styles.doneText}>완료</Text>
                 </TouchableOpacity>
               </View>
 
-              {/* 지금 재생 중 카드 (무한 추천 모드에서 명확히 분리) */}
-              {isAutoplay && (
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ paddingBottom: 32 }}
+              >
+                {/* 1. 지금 재생 중 */}
+                <Text style={styles.queueSectionHeader}>지금 재생 중</Text>
                 <View style={styles.nowPlayingCard}>
                   <View style={styles.queueThumbFrame}>
                     <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.queueThumb} />
                   </View>
                   <View style={styles.queueInfo}>
-                    <Text style={styles.nowPlayingLabel}>지금 재생 중</Text>
                     <Text style={styles.queueTitleActive} numberOfLines={1}>
                       {currentTrack.title}
                     </Text>
+                    <Text style={styles.queueArtist} numberOfLines={1}>
+                      {currentTrack.artist}
+                    </Text>
                   </View>
-                </View>
-              )}
-
-              {/* 무한 추천 토글 + 추천곡 새로고침 바 */}
-              <View style={styles.queueToolsBar}>
-                <TouchableOpacity
-                  style={[styles.toolPill, isAutoplay && styles.toolPillActive]}
-                  onPress={onToggleAutoplay}
-                >
                   <Ionicons
-                    name="infinite"
-                    size={16}
-                    color={isAutoplay ? '#FF2D55' : 'rgba(255,255,255,0.65)'}
+                    name={isPlaying ? 'volume-high' : 'pause'}
+                    size={18}
+                    color="#FF2D55"
+                    style={{ marginLeft: 8 }}
                   />
-                  <Text style={[styles.toolPillText, isAutoplay && styles.toolPillTextActive]}>
-                    {isAutoplay ? '무한 추천 켜짐 (20곡 유지)' : '무한 추천 꺼짐'}
-                  </Text>
-                </TouchableOpacity>
+                </View>
 
-                <TouchableOpacity
-                  style={styles.toolRefreshBtn}
-                  onPress={onFillRelated}
-                  disabled={isLoadingRelated}
-                >
-                  {isLoadingRelated ? (
-                    <ActivityIndicator size="small" color="#FF2D55" />
-                  ) : (
-                    <Ionicons name="sparkles" size={14} color="#FF2D55" />
-                  )}
-                  <Text style={styles.toolRefreshText}>
-                    {isLoadingRelated ? '보충 중' : '새로 채우기'}
-                  </Text>
-                </TouchableOpacity>
-              </View>
+                {/* 2. 다음 재생 목록 (수동 예약 우선순위 큐) */}
+                {manualQueue.length > 0 && (
+                  <View style={styles.queueSectionBlock}>
+                    <View style={styles.queueSectionHeaderRow}>
+                      <Text style={styles.queueSectionHeader}>
+                        다음 재생 목록 · {manualQueue.length}곡
+                      </Text>
+                      <TouchableOpacity onPress={onClearManualQueue}>
+                        <Text style={styles.clearQueueText}>비우기</Text>
+                      </TouchableOpacity>
+                    </View>
 
-              <FlatList
-                data={upcomingEntries}
-                keyExtractor={(entry) => `${entry.item.videoID}_${entry.actualIndex}`}
-                showsVerticalScrollIndicator={false}
-                ListEmptyComponent={
-                  <Text style={styles.emptyQueueText}>
-                    {isLoadingRelated
-                      ? '재생 안정화 후 비슷한 추천곡을 채우는 중...'
-                      : '다음 대기열이 비어 있습니다'}
-                  </Text>
-                }
-                renderItem={({ item: entry }) => {
-                  const active = !isAutoplay && entry.actualIndex === currentIndex;
-                  const canMoveTop = entry.actualIndex > currentIndex + 1;
-                  return (
-                    <TouchableOpacity
-                      style={[styles.queueRow, active && styles.queueRowActive]}
-                      onPress={() => onSelectQueueIndex(entry.actualIndex)}
-                    >
-                      <Text style={styles.queueNum}>{entry.displayNum}</Text>
-                      <View style={styles.queueThumbFrame}>
-                        <Image
-                          source={{ uri: entry.item.thumbnailURL }}
-                          style={styles.queueThumb}
-                        />
-                      </View>
-                      <View style={styles.queueInfo}>
-                        <Text
-                          style={[styles.queueTitle, active && styles.queueTitleActive]}
-                          numberOfLines={1}
-                        >
-                          {entry.item.title}
-                        </Text>
-                        <Text style={styles.queueArtist} numberOfLines={1}>
-                          {entry.item.artist} · {entry.item.durationText}
-                        </Text>
-                      </View>
-
-                      {canMoveTop && (
+                    {manualQueue.map((item, idx) => (
+                      <TouchableOpacity
+                        key={`manual_${item.videoID}_${idx}`}
+                        style={styles.queueRow}
+                        onPress={() => onSelectManualIndex(idx)}
+                      >
+                        <Text style={styles.manualBadgeNum}>{idx + 1}</Text>
+                        <View style={styles.queueThumbFrame}>
+                          <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
+                        </View>
+                        <View style={styles.queueInfo}>
+                          <Text style={styles.queueTitle} numberOfLines={1}>
+                            {item.title}
+                          </Text>
+                          <Text style={styles.queueArtist} numberOfLines={1}>
+                            {item.artist} · {item.durationText}
+                          </Text>
+                        </View>
+                        {idx > 0 && (
+                          <TouchableOpacity
+                            style={styles.queueIconBtn}
+                            onPress={() => onMoveManualUp(idx)}
+                          >
+                            <Ionicons name="arrow-up" size={16} color="rgba(255,255,255,0.65)" />
+                          </TouchableOpacity>
+                        )}
                         <TouchableOpacity
                           style={styles.queueIconBtn}
-                          onPress={() => onMoveQueueToNext(entry.actualIndex)}
-                        >
-                          <Ionicons name="arrow-up" size={16} color="rgba(255,255,255,0.6)" />
-                        </TouchableOpacity>
-                      )}
-
-                      {!active && (
-                        <TouchableOpacity
-                          style={styles.queueIconBtn}
-                          onPress={() => onRemoveQueueIndex(entry.actualIndex)}
+                          onPress={() => onRemoveManualIndex(idx)}
                         >
                           <Ionicons name="close" size={17} color="#8E8E93" />
                         </TouchableOpacity>
-                      )}
-                    </TouchableOpacity>
-                  );
-                }}
-              />
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
+
+                {/* 3. 추천 대기열 (자동 추천 20곡 또는 일반 목록) */}
+                <View style={styles.queueSectionBlock}>
+                  <View style={styles.queueSectionHeaderRow}>
+                    <Text style={styles.queueSectionHeader}>
+                      {isAutoplay
+                        ? `추천 대기열 · ${autoQueue.length}곡`
+                        : `다음 목록 · ${autoQueue.length}곡`}
+                    </Text>
+
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                      <TouchableOpacity
+                        style={[styles.toolPill, isAutoplay && styles.toolPillActive]}
+                        onPress={onToggleAutoplay}
+                      >
+                        <Ionicons
+                          name="infinite"
+                          size={14}
+                          color={isAutoplay ? '#FF2D55' : 'rgba(255,255,255,0.65)'}
+                        />
+                        <Text style={[styles.toolPillText, isAutoplay && styles.toolPillTextActive]}>
+                          {isAutoplay ? '자동 추천' : '일반 목록'}
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.toolRefreshBtn}
+                        onPress={onFillRelated}
+                        disabled={isLoadingRelated}
+                      >
+                        {isLoadingRelated ? (
+                          <ActivityIndicator size="small" color="#FF2D55" />
+                        ) : (
+                          <Ionicons name="sparkles" size={14} color="#FF2D55" />
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+
+                  {autoQueue.length === 0 ? (
+                    <Text style={styles.emptyQueueText}>
+                      {isLoadingRelated
+                        ? '비슷한 분위기의 추천곡 20곡을 채우는 중...'
+                        : '추천 대기열이 비어 있습니다'}
+                    </Text>
+                  ) : (
+                    autoQueue.map((item, idx) => (
+                      <TouchableOpacity
+                        key={`auto_${item.videoID}_${idx}`}
+                        style={styles.queueRow}
+                        onPress={() => onSelectAutoIndex(idx)}
+                      >
+                        <Text style={styles.queueNum}>{idx + 1}</Text>
+                        <View style={styles.queueThumbFrame}>
+                          <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
+                        </View>
+                        <View style={styles.queueInfo}>
+                          <Text style={styles.queueTitle} numberOfLines={1}>
+                            {item.title}
+                          </Text>
+                          <Text style={styles.queueArtist} numberOfLines={1}>
+                            {item.artist} · {item.durationText}
+                          </Text>
+                        </View>
+
+                        <TouchableOpacity
+                          style={styles.queueIconBtn}
+                          onPress={() => onPromoteAutoToManual(idx)}
+                        >
+                          <Ionicons name="arrow-up" size={16} color="rgba(255,255,255,0.6)" />
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={styles.queueIconBtn}
+                          onPress={() => onRemoveAutoIndex(idx)}
+                        >
+                          <Ionicons name="close" size={17} color="#8E8E93" />
+                        </TouchableOpacity>
+                      </TouchableOpacity>
+                    ))
+                  )}
+                </View>
+              </ScrollView>
             </View>
           ) : subView === 'sleep' ? (
             /* 취침 타이머 뷰 */
@@ -467,9 +499,10 @@ export default function FullPlayerModal({
 
               <View style={styles.metaRow}>
                 <View style={{ flex: 1, marginRight: 10 }}>
-                  <Text style={styles.trackTitle} numberOfLines={1}>
-                    {currentTrack.title}
-                  </Text>
+                  <MarqueeText
+                    text={currentTrack.title}
+                    style={styles.trackTitle}
+                  />
                   <Text style={styles.trackArtist} numberOfLines={1}>
                     {currentTrack.artist}
                   </Text>
@@ -546,7 +579,7 @@ export default function FullPlayerModal({
                 </TouchableOpacity>
               </View>
 
-              {/* 하단 3단 유틸리티 바 (가사 / 취침 타이머 / 대기열) */}
+              {/* 하단 3단 유틸리티 바 */}
               <View style={styles.bottomActions}>
                 <TouchableOpacity
                   style={styles.bottomBtn}
@@ -576,7 +609,7 @@ export default function FullPlayerModal({
                 >
                   <Ionicons name="list" size={19} color="rgba(255,255,255,0.72)" />
                   <Text style={styles.bottomBtnText}>
-                    대기열 ({upcomingCount})
+                    대기열 ({totalUpcomingCount})
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -756,7 +789,7 @@ const styles = StyleSheet.create({
   },
   subTitle: {
     color: '#FFFFFF',
-    fontSize: 17,
+    fontSize: 18,
     fontWeight: '700',
   },
   subSubtitle: {
@@ -838,33 +871,41 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  queueSectionBlock: {
+    marginTop: 16,
+  },
+  queueSectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  queueSectionHeader: {
+    color: 'rgba(255, 255, 255, 0.6)',
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+    marginBottom: 6,
+  },
+  clearQueueText: {
+    color: '#FF2D55',
+    fontSize: 12,
+    fontWeight: '600',
+  },
   nowPlayingCard: {
     flexDirection: 'row',
     alignItems: 'center',
     padding: 10,
     borderRadius: 12,
     backgroundColor: 'rgba(255, 45, 85, 0.14)',
-    marginBottom: 10,
-  },
-  nowPlayingLabel: {
-    color: 'rgba(255,255,255,0.6)',
-    fontSize: 11,
-    fontWeight: '600',
-    marginBottom: 2,
-  },
-  queueToolsBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 10,
   },
   toolPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 16,
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 14,
     backgroundColor: 'rgba(255,255,255,0.08)',
   },
   toolPillActive: {
@@ -872,45 +913,42 @@ const styles = StyleSheet.create({
   },
   toolPillText: {
     color: 'rgba(255,255,255,0.7)',
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: '600',
   },
   toolPillTextActive: {
     color: '#FF2D55',
   },
   toolRefreshBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  toolRefreshText: {
-    color: '#FF2D55',
-    fontSize: 12,
-    fontWeight: '600',
+    padding: 6,
   },
   emptyQueueText: {
     color: 'rgba(255,255,255,0.5)',
     textAlign: 'center',
-    marginTop: 40,
-    fontSize: 14,
+    marginTop: 28,
+    fontSize: 13,
   },
   queueRow: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 8,
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     borderRadius: 10,
-  },
-  queueRowActive: {
-    backgroundColor: 'rgba(255, 45, 85, 0.14)',
   },
   queueNum: {
     width: 22,
     color: 'rgba(255,255,255,0.4)',
     fontSize: 12,
     fontWeight: '600',
+    textAlign: 'center',
+    marginRight: 6,
+    fontVariant: ['tabular-nums'],
+  },
+  manualBadgeNum: {
+    width: 22,
+    color: '#FF2D55',
+    fontSize: 12,
+    fontWeight: '700',
     textAlign: 'center',
     marginRight: 6,
     fontVariant: ['tabular-nums'],

@@ -3,7 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 const SAVED_TRACKS_KEY = '@mymusic_saved_tracks_v1';
 const PLAYLISTS_KEY = '@mymusic_playlists_v1';
 const RECENT_SEARCHES_KEY = '@mymusic_recent_searches_v1';
-const LAST_PLAYBACK_KEY = '@mymusic_last_playback_v1';
+const LAST_PLAYBACK_KEY = '@mymusic_last_playback_v2';
 const RECENTLY_PLAYED_KEY = '@mymusic_recently_played_v1';
 
 async function readJson(key, fallback) {
@@ -143,13 +143,17 @@ export async function getLastPlaybackState() {
   return state;
 }
 
-export async function saveLastPlaybackState(track, queue, index, isAutoplay = false) {
+export async function saveLastPlaybackState(
+  track,
+  manualQueue = [],
+  autoQueue = [],
+  isAutoplay = true
+) {
   if (!track?.videoID) return;
-  const trimmedQueue = Array.isArray(queue) ? queue.slice(0, 50) : [track];
   await writeJson(LAST_PLAYBACK_KEY, {
     track,
-    queue: trimmedQueue,
-    index: Math.min(Math.max(index || 0, 0), Math.max(trimmedQueue.length - 1, 0)),
+    manualQueue: Array.isArray(manualQueue) ? manualQueue.slice(0, 30) : [],
+    autoQueue: Array.isArray(autoQueue) ? autoQueue.slice(0, 30) : [],
     isAutoplay: Boolean(isAutoplay),
     savedAt: Date.now(),
   });
