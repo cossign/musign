@@ -1,0 +1,21 @@
+{
+  "expo": {
+    "name": "MyMusic",
+    "slug": "mymusic-player",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.personal.mymusic",
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "audio"
+        ]
+      }
+    },
+    "plugins": [
+      "expo-audio"
+    ]
+  }
+}
