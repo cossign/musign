@@ -1,0 +1,44 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build & Archive (Unsigned)
+        run: |
+          xcodebuild archive \
+            -project MusicApp.xcodeproj \
+            -scheme MusicApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/MusicApp.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package IPA
+        run: |
+          mkdir -p build/Payload
+          cp -r build/MusicApp.xcarchive/Products/Applications/MusicApp.app build/Payload/
+          cd build && zip -qr MusicApp.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicApp-Unsigned-IPA
+          path: build/MusicApp.ipa
