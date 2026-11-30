@@ -91,7 +91,7 @@ export function initWebYouTubeEngine(callbacks = {}) {
         activeCallbacks.onProgress?.(cur, dur);
       }
     }
-  }, 400);
+  }, 150);
 }
 
 export function webLoadVideo(videoID) {

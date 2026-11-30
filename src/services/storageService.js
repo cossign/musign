@@ -5,6 +5,7 @@ const PLAYLISTS_KEY = '@mymusic_playlists_v1';
 const RECENT_SEARCHES_KEY = '@mymusic_recent_searches_v1';
 const LAST_PLAYBACK_KEY = '@mymusic_last_playback_v2';
 const RECENTLY_PLAYED_KEY = '@mymusic_recently_played_v1';
+const LYRICS_OFFSETS_KEY = '@mymusic_lyrics_offsets_v1';
 
 async function readJson(key, fallback) {
   try {
@@ -179,4 +180,28 @@ export async function saveLastPlaybackState(
     isAutoplay: Boolean(isAutoplay),
     savedAt: Date.now(),
   });
+}
+
+// 6. 곡별 가사 싱크 미세조절 오프셋 저장/조회 (초 단위)
+export async function getLyricsOffset(videoID) {
+  if (!videoID) return 0;
+  const map = await readJson(LYRICS_OFFSETS_KEY, {});
+  const val = map?.[videoID];
+  return typeof val === 'number' && isFinite(val) ? val : 0;
+}
+
+export async function saveLyricsOffset(videoID, offsetSec) {
+  if (!videoID || typeof offsetSec !== 'number' || !isFinite(offsetSec)) return;
+  const map = await readJson(LYRICS_OFFSETS_KEY, {});
+  const next = { ...(map && typeof map === 'object' ? map : {}) };
+  if (Math.abs(offsetSec) < 0.01) {
+    delete next[videoID];
+  } else {
+    next[videoID] = Math.round(offsetSec * 10) / 10;
+  }
+  const keys = Object.keys(next);
+  if (keys.length > 200) {
+    keys.slice(0, keys.length - 200).forEach((k) => delete next[k]);
+  }
+  await writeJson(LYRICS_OFFSETS_KEY, next);
 }

@@ -264,7 +264,7 @@ export const YOUTUBE_DOM_CONTROLLER = `
     }
     syncMediaPosition(video);
 
-    var roundedCur = Math.floor(cur * 2) / 2;
+    var roundedCur = Math.floor(cur * 10) / 10;
     var stateKey = activeId + '|' + playing + '|' + roundedCur + '|' + Math.floor(dur);
 
     if (stateKey !== window.__lastStateKey) {
@@ -277,7 +277,7 @@ export const YOUTUBE_DOM_CONTROLLER = `
         duration: dur
       });
     }
-  }, 400);
+  }, 200);
 })();
 true;
 `;
