@@ -115,13 +115,14 @@ export default function PlaylistSettingsModal({
                     검색어 뒤에 자동으로 &apos; lyrics&apos;를 붙여 가사 영상 우선 검색
                   </Text>
                 </View>
-                <Switch
-                  value={Boolean(autoLyricsSearch)}
-                  onValueChange={onToggleAutoLyricsSearch}
-                  trackColor={{ false: '#3A3A3C', true: '#FF2D55' }}
-                  thumbColor="#FFFFFF"
-                  ios_backgroundColor="#3A3A3C"
-                />
+                <View
+                  pointerEvents="none"
+                  style={[styles.switchTrack, autoLyricsSearch && styles.switchTrackOn]}
+                >
+                  <View
+                    style={[styles.switchThumb, autoLyricsSearch && styles.switchThumbOn]}
+                  />
+                </View>
               </TouchableOpacity>
 
               <Text style={[styles.sectionLabel, { marginTop: 18 }]}>플레이리스트 정렬</Text>
@@ -224,6 +225,27 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 3,
     lineHeight: 16,
+  },
+  switchTrack: {
+    width: 46,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: '#3A3A3C',
+    padding: 2,
+    justifyContent: 'center',
+  },
+  switchTrackOn: {
+    backgroundColor: '#FF2D55',
+  },
+  switchThumb: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: '#FFFFFF',
+    transform: [{ translateX: 0 }],
+  },
+  switchThumbOn: {
+    transform: [{ translateX: 20 }],
   },
   renameRow: {
     flexDirection: 'row',
