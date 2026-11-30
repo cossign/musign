@@ -21,6 +21,8 @@ import {
   searchTracks,
   getSearchSuggestions,
   getRelatedTracks,
+  extractCoreSongTitle,
+  isSameCoreTitle,
 } from './src/services/youtubeService';
 import {
   getSavedTracks,
@@ -129,6 +131,7 @@ export default function App() {
   const playHistoryRef = useRef([]);
   const relatedPoolRef = useRef([]);
   const seenRadioIdsRef = useRef(new Set());
+  const seenRadioTitlesRef = useRef(new Set());
   const pendingRefillTrackIdRef = useRef(null);
   const isRefillingRef = useRef(false);
 
@@ -181,15 +184,23 @@ export default function App() {
     return copy;
   }, [playlists, playlistSortMode]);
 
-  const markSeenRadioId = (videoID) => {
-    if (!videoID) return;
-    if (seenRadioIdsRef.current.size > 180) {
-      const oldest = Array.from(seenRadioIdsRef.current).slice(0, 60);
-      oldest.forEach((id) => seenRadioIdsRef.current.delete(id));
+  const markSeenRadioId = (videoID, title = '') => {
+    if (videoID) {
+      if (seenRadioIdsRef.current.size > 180) {
+        const oldest = Array.from(seenRadioIdsRef.current).slice(0, 60);
+        oldest.forEach((id) => seenRadioIdsRef.current.delete(id));
+      }
+      seenRadioIdsRef.current.add(videoID);
     }
-    seenRadioIdsRef.current.add(videoID);
+    const core = extractCoreSongTitle(title);
+    if (core && core.length >= 2) {
+      if (seenRadioTitlesRef.current.size > 180) {
+        const oldestTitles = Array.from(seenRadioTitlesRef.current).slice(0, 60);
+        oldestTitles.forEach((t) => seenRadioTitlesRef.current.delete(t));
+      }
+      seenRadioTitlesRef.current.add(core);
+    }
   };
-
   // 1. 초기 오디오 세션 + 로컬 데이터/마지막 세션 복원
   useEffect(() => {
     let mounted = true;
@@ -421,8 +432,8 @@ export default function App() {
     const prevAuto = [...autoQueueRef.current];
 
     if (forceReset) {
-      // 기존 추천 대기열에 있던 곡들을 전부 제외 목록에 등록해 중복 재등장 차단
-      prevAuto.forEach((t) => markSeenRadioId(t?.videoID));
+      // 기존 추천 대기열의 ID와 핵심 제목을 모두 제외 등록 (다른 영상의 동일 곡 재등장 차단)
+      prevAuto.forEach((t) => markSeenRadioId(t?.videoID, t?.title));
       relatedPoolRef.current = [];
       autoQueueRef.current = [];
       setAutoQueue([]);
@@ -435,7 +446,7 @@ export default function App() {
     setIsLoadingRelated(true);
 
     try {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         if (!autoplayRef.current && !forceReset) break;
         if (forceReset && currentTrackRef.current?.videoID !== current.videoID) break;
 
@@ -453,15 +464,35 @@ export default function App() {
           ...currentAuto.map((t) => t.videoID),
         ]);
 
+        const excludeTitles = new Set([
+          ...seenRadioTitlesRef.current,
+          extractCoreSongTitle(latestCurrent.title),
+          ...manualQueueRef.current.map((t) => extractCoreSongTitle(t.title)),
+          ...currentAuto.map((t) => extractCoreSongTitle(t.title)),
+        ]);
+        excludeTitles.delete('');
+
+        const hasDupTitle = (title) => {
+          const core = extractCoreSongTitle(title);
+          if (!core) return false;
+          for (const ex of excludeTitles) {
+            if (isSameCoreTitle(core, ex)) return true;
+          }
+          return false;
+        };
+
         const additions = [];
 
         if (relatedPoolRef.current.length > 0) {
           const restPool = [];
           for (const cand of relatedPoolRef.current) {
-            if (additions.length < needed && !excludeIds.has(cand.videoID)) {
+            const dup = excludeIds.has(cand.videoID) || hasDupTitle(cand.title);
+            if (!dup && additions.length < needed) {
               additions.push(cand);
               excludeIds.add(cand.videoID);
-            } else if (!excludeIds.has(cand.videoID)) {
+              const core = extractCoreSongTitle(cand.title);
+              if (core) excludeTitles.add(core);
+            } else if (!dup) {
               restPool.push(cand);
             }
           }
@@ -469,33 +500,26 @@ export default function App() {
         }
 
         if (additions.length < needed) {
-          // 새로고침 시에는 방금 지운 대기열이나 새로 채워진 곡을 교차 시드로 써서 비슷한 분위기의 새 곡 확보
-          let seedTrack = latestCurrent;
-          if (forceReset) {
-            if (attempt === 0 && prevAuto.length > 0) {
-              seedTrack = prevAuto[Math.floor(Math.random() * prevAuto.length)];
-            } else if (attempt === 1) {
-              seedTrack = latestCurrent;
-            } else if (currentAuto.length > 0) {
-              seedTrack = currentAuto[currentAuto.length - 1];
-            }
-          } else {
-            seedTrack =
-              attempt === 0 && currentAuto.length > 0
-                ? currentAuto[currentAuto.length - 1]
-                : attempt === 1 && currentAuto.length > 2
-                ? currentAuto[Math.floor(currentAuto.length / 2)]
-                : latestCurrent;
-          }
+          // 핵심: 항상 현재 재생 곡(latestCurrent)을 앵커로 고정하여 분위기 이탈(드리프트) 차단
+          const anchorSeed =
+            attempt === 0 || forceReset
+              ? latestCurrent
+              : currentAuto.length > 0
+              ? currentAuto[currentAuto.length - 1]
+              : latestCurrent;
 
-          const fetched = await getRelatedTracks(seedTrack, 25, excludeIds, {
-            preferFresh: forceReset,
+          const fetched = await getRelatedTracks(anchorSeed, 28, excludeIds, {
+            preferFresh: forceReset || attempt > 0,
+            excludeTitles,
           });
           const overflow = [];
 
           for (const t of fetched) {
-            if (excludeIds.has(t.videoID)) continue;
+            if (excludeIds.has(t.videoID) || hasDupTitle(t.title)) continue;
             excludeIds.add(t.videoID);
+            const core = extractCoreSongTitle(t.title);
+            if (core) excludeTitles.add(core);
+
             if (additions.length < needed) {
               additions.push(t);
             } else {
@@ -510,8 +534,17 @@ export default function App() {
 
         if (additions.length > 0) {
           const latestAuto = [...autoQueueRef.current];
-          const latestSet = new Set(latestAuto.map((t) => t.videoID));
-          const dedupedAdditions = additions.filter((t) => !latestSet.has(t.videoID));
+          const latestIds = new Set(latestAuto.map((t) => t.videoID));
+          const latestCores = latestAuto.map((t) => extractCoreSongTitle(t.title)).filter(Boolean);
+          const dedupedAdditions = additions.filter((t) => {
+            if (latestIds.has(t.videoID)) return false;
+            const c = extractCoreSongTitle(t.title);
+            if (c && latestCores.some((ex) => isSameCoreTitle(c, ex))) return false;
+            latestIds.add(t.videoID);
+            if (c) latestCores.push(c);
+            return true;
+          });
+
           const nextAuto = [...latestAuto, ...dedupedAdditions].slice(0, TARGET_AUTO_COUNT);
 
           autoQueueRef.current = nextAuto;
@@ -522,9 +555,6 @@ export default function App() {
             nextAuto,
             autoplayRef.current
           );
-        } else if (forceReset && attempt < 2) {
-          // 시드 1곳에서 새 곡이 안 나왔더라도 다음 시드로 계속 시도
-          continue;
         } else {
           break;
         }
@@ -591,7 +621,7 @@ export default function App() {
     watchdogRetriedRef.current = false;
     seekLockUntilRef.current = 0;
 
-    markSeenRadioId(track.videoID);
+    markSeenRadioId(track.videoID, track.title);
     setCurrentTrack(track);
     currentTrackRef.current = track;
 
@@ -691,7 +721,7 @@ export default function App() {
       playHistoryRef.current = [...playHistoryRef.current, currentTrackRef.current].slice(-30);
     }
     for (let i = 0; i < idx; i += 1) {
-      markSeenRadioId(q[i]?.videoID);
+      markSeenRadioId(q[i]?.videoID, q[i]?.title);
     }
 
     const picked = q[idx];
@@ -774,6 +804,11 @@ export default function App() {
     if (currentTrackRef.current && currentTrackRef.current.videoID !== track.videoID) {
       playHistoryRef.current = [...playHistoryRef.current, currentTrackRef.current].slice(-30);
     }
+    // 새 곡으로 라디오를 시작할 때 이전 곡에서 스킵했던 제외 기록은 초기화하고 최근 들은 곡만 유지
+    seenRadioIdsRef.current = new Set(playHistoryRef.current.slice(-15).map((t) => t.videoID));
+    seenRadioTitlesRef.current = new Set(
+      playHistoryRef.current.slice(-15).map((t) => extractCoreSongTitle(t.title)).filter(Boolean)
+    );
     relatedPoolRef.current = [];
     autoplayRef.current = true;
     setIsAutoplay(true);
@@ -968,7 +1003,7 @@ export default function App() {
 
   const handleRemoveAutoIndex = (idx) => {
     const removed = autoQueueRef.current[idx];
-    if (removed) markSeenRadioId(removed.videoID);
+    if (removed) markSeenRadioId(removed.videoID, removed.title);
 
     const nextAuto = autoQueueRef.current.filter((_, i) => i !== idx);
     autoQueueRef.current = nextAuto;
