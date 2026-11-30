@@ -418,7 +418,11 @@ export default function App() {
     const current = currentTrackRef.current;
     if (!current?.videoID) return;
 
+    const prevAuto = [...autoQueueRef.current];
+
     if (forceReset) {
+      // 기존 추천 대기열에 있던 곡들을 전부 제외 목록에 등록해 중복 재등장 차단
+      prevAuto.forEach((t) => markSeenRadioId(t?.videoID));
       relatedPoolRef.current = [];
       autoQueueRef.current = [];
       setAutoQueue([]);
@@ -465,14 +469,28 @@ export default function App() {
         }
 
         if (additions.length < needed) {
-          const seedTrack =
-            attempt === 0 && currentAuto.length > 0
-              ? currentAuto[currentAuto.length - 1]
-              : attempt === 1 && currentAuto.length > 2
-              ? currentAuto[Math.floor(currentAuto.length / 2)]
-              : latestCurrent;
+          // 새로고침 시에는 방금 지운 대기열이나 새로 채워진 곡을 교차 시드로 써서 비슷한 분위기의 새 곡 확보
+          let seedTrack = latestCurrent;
+          if (forceReset) {
+            if (attempt === 0 && prevAuto.length > 0) {
+              seedTrack = prevAuto[Math.floor(Math.random() * prevAuto.length)];
+            } else if (attempt === 1) {
+              seedTrack = latestCurrent;
+            } else if (currentAuto.length > 0) {
+              seedTrack = currentAuto[currentAuto.length - 1];
+            }
+          } else {
+            seedTrack =
+              attempt === 0 && currentAuto.length > 0
+                ? currentAuto[currentAuto.length - 1]
+                : attempt === 1 && currentAuto.length > 2
+                ? currentAuto[Math.floor(currentAuto.length / 2)]
+                : latestCurrent;
+          }
 
-          const fetched = await getRelatedTracks(seedTrack, 25, excludeIds);
+          const fetched = await getRelatedTracks(seedTrack, 25, excludeIds, {
+            preferFresh: forceReset,
+          });
           const overflow = [];
 
           for (const t of fetched) {
@@ -504,13 +522,16 @@ export default function App() {
             nextAuto,
             autoplayRef.current
           );
+        } else if (forceReset && attempt < 2) {
+          // 시드 1곳에서 새 곡이 안 나왔더라도 다음 시드로 계속 시도
+          continue;
         } else {
           break;
         }
       }
 
       if (!silent) {
-        showToast(`추천 대기열 ${autoQueueRef.current.length}곡 준비 완료`);
+        showToast(`새로운 추천곡 ${autoQueueRef.current.length}곡으로 변경됨`);
       }
     } catch {
       if (!silent) showToast('추천곡을 불러오지 못했습니다');

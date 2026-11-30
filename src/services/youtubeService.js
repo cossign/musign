@@ -422,24 +422,44 @@ function filterRelatedCandidates(candidates, seedTrack, limit, excludeIds = new 
   return [...primary, ...secondary].slice(0, limit);
 }
 
-// 다중 홉(Multi-hop) 추천곡 조회: 1차 결과가 부족하면 추천된 곡들을 추가 시드로 병렬 확장해 20곡 이상 확보
-export async function getRelatedTracks(seedTrack, limit = 25, excludeIds = new Set()) {
+// 다중 홉(Multi-hop) 추천곡 조회: 1차 결과가 기존 대기열과 겹쳐 부족해도 2차 연관 곡으로 병렬 확장
+export async function getRelatedTracks(
+  seedTrack,
+  limit = 25,
+  excludeIds = new Set(),
+  { preferFresh = false } = {}
+) {
   if (!seedTrack?.videoID || seedTrack.videoID.startsWith('offline_')) return [];
 
   const firstRaw = await fetchRawRelatedForVideo(seedTrack.videoID);
   let collected = filterRelatedCandidates(firstRaw, seedTrack, limit, excludeIds);
 
-  // 1차 결과가 요청 수량(예: 20곡)보다 적으면 발견된 곡들 중 2곡을 추가 시드로 병렬 확장
-  if (collected.length < limit && collected.length > 0) {
-    const hopSeeds = [collected[0], collected[Math.floor(collected.length / 2)]].filter(
-      (t, i, arr) => t && arr.findIndex((x) => x.videoID === t.videoID) === i
-    );
+  // 1차 결과가 부족하거나 새로고침(preferFresh)이면 1차 후보/원본에서 시드 3곡을 뽑아 2차 병렬 확장
+  if (collected.length < limit || preferFresh) {
+    const seedPool = collected.length > 0 ? collected : firstRaw;
+    const shuffledPool = [...seedPool]
+      .filter((t) => t?.videoID && t.videoID !== seedTrack.videoID)
+      .sort(() => Math.random() - 0.5);
 
-    const hopRawLists = await Promise.all(
-      hopSeeds.map((t) => fetchRawRelatedForVideo(t.videoID))
-    );
-    const mergedRaw = [...firstRaw, ...hopRawLists.flat()];
-    collected = filterRelatedCandidates(mergedRaw, seedTrack, limit, excludeIds);
+    const hopSeeds = [];
+    for (const cand of shuffledPool) {
+      if (hopSeeds.length >= 3) break;
+      if (!hopSeeds.some((x) => x.videoID === cand.videoID)) {
+        hopSeeds.push(cand);
+      }
+    }
+
+    if (hopSeeds.length > 0) {
+      const hopRawLists = await Promise.all(
+        hopSeeds.map((t) => fetchRawRelatedForVideo(t.videoID))
+      );
+      const hopFlattened = hopRawLists.flat();
+      // 새로고침일 때는 2차 확장 곡들을 앞쪽으로 섞어 완전히 새로운 구성 우선 배치
+      const mergedRaw = preferFresh
+        ? [...hopFlattened.sort(() => Math.random() - 0.5), ...firstRaw]
+        : [...firstRaw, ...hopFlattened];
+      collected = filterRelatedCandidates(mergedRaw, seedTrack, limit, excludeIds);
+    }
   }
 
   // 그래도 부족할 경우 아티스트 기반 음악 검색으로 보충
