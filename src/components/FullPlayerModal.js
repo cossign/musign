@@ -15,17 +15,32 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import SeekBar from './SeekBar';
 import MarqueeText from './MarqueeText';
-import { fetchLyrics } from '../services/lyricsService';
+import { fetchLyrics, formatCandidateLyrics } from '../services/lyricsService';
 
 const IS_WEB = Platform.OS === 'web';
 
-const SLEEP_OPTIONS = [
+const SLEEP_SHORTCUTS = [
   { label: '타이머 끄기', mode: 'off', minutes: 0, icon: 'close-circle-outline' },
   { label: '현재 곡 끝까지', mode: 'endOfTrack', minutes: 0, icon: 'musical-note-outline' },
-  { label: '15분 뒤 종료', mode: 'timer', minutes: 15, icon: 'moon-outline' },
-  { label: '30분 뒤 종료', mode: 'timer', minutes: 30, icon: 'moon-outline' },
-  { label: '60분 뒤 종료', mode: 'timer', minutes: 60, icon: 'moon-outline' },
+  { label: '15분 뒤', mode: 'timer', minutes: 15, icon: 'moon-outline' },
+  { label: '30분 뒤', mode: 'timer', minutes: 30, icon: 'moon-outline' },
+  { label: '60분 뒤', mode: 'timer', minutes: 60, icon: 'moon-outline' },
+  { label: '2시간 뒤', mode: 'timer', minutes: 120, icon: 'moon-outline' },
+  { label: '4시간 뒤', mode: 'timer', minutes: 240, icon: 'moon-outline' },
+  { label: '6시간 뒤', mode: 'timer', minutes: 360, icon: 'moon-outline' },
+  { label: '8시간 뒤', mode: 'timer', minutes: 480, icon: 'moon-outline' },
+  { label: '10시간 뒤', mode: 'timer', minutes: 600, icon: 'moon-outline' },
+  { label: '12시간 뒤', mode: 'timer', minutes: 720, icon: 'moon-outline' },
 ];
+
+function formatCountdown(sec) {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) return `${h}시간 ${m}분 ${s < 10 ? '0' : ''}${s}초 남음`;
+  return `${m}분 ${s < 10 ? '0' : ''}${s}초 남음`;
+}
 
 export default function FullPlayerModal({
   visible,
@@ -42,6 +57,8 @@ export default function FullPlayerModal({
   manualQueue,
   autoQueue,
   isSaved,
+  sleepMode,
+  sleepRemainSec,
   sleepTimerLabel,
   isLoadingRelated,
   onTogglePlayPause,
@@ -61,6 +78,7 @@ export default function FullPlayerModal({
   onRemoveAutoIndex,
   onPromoteAutoToManual,
   onSetSleepTimer,
+  onAdjustSleepTimer,
   onReloadEngine,
   onFillRelated,
 }) {
@@ -70,13 +88,34 @@ export default function FullPlayerModal({
     found: false,
     synced: false,
     lines: [],
+    lang: '',
+    selectedId: null,
+    candidates: [],
   });
+  const [showLyricsPicker, setShowLyricsPicker] = useState(false);
   const [manualLyricsQuery, setManualLyricsQuery] = useState('');
 
-  const artScale = useRef(new Animated.Value(isPlaying ? 1 : 0.9)).current;
+  // 취침 타이머 수동 입력 상태
+  const [customHours, setCustomHours] = useState('');
+  const [customMinutes, setCustomMinutes] = useState('');
+
+  // 스포티파이식 가사 자동 고정 상태: 'auto' | 'manual_away' | 'manual_in_view'
+  const [lyricFollowMode, setLyricFollowMode] = useState('auto');
+  const followModeRef = useRef('auto');
   const lyricsScrollRef = useRef(null);
-  const lineYMapRef = useRef({});
-  const userScrollingUntilRef = useRef(0);
+  const lineLayoutMapRef = useRef({});
+  const scrollYRef = useRef(0);
+  const viewportHeightRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
+
+  const artScale = useRef(new Animated.Value(isPlaying ? 1 : 0.9)).current;
+
+  const updateFollowMode = (nextMode) => {
+    if (followModeRef.current !== nextMode) {
+      followModeRef.current = nextMode;
+      setLyricFollowMode(nextMode);
+    }
+  };
 
   useEffect(() => {
     Animated.spring(artScale, {
@@ -88,13 +127,20 @@ export default function FullPlayerModal({
   }, [isPlaying, artScale]);
 
   useEffect(() => {
-    if (!visible) setSubView('player');
+    if (!visible) {
+      setSubView('player');
+      setShowLyricsPicker(false);
+    }
   }, [visible]);
 
+  // 가사 조회
   useEffect(() => {
     if (!visible || subView !== 'lyrics' || !currentTrack?.videoID) return;
     let active = true;
-    lineYMapRef.current = {};
+    lineLayoutMapRef.current = {};
+    scrollYRef.current = 0;
+    setShowLyricsPicker(false);
+    updateFollowMode('auto');
     setLyricsState((prev) => ({ ...prev, loading: true }));
 
     fetchLyrics({
@@ -115,7 +161,9 @@ export default function FullPlayerModal({
   const handleManualLyricsSearch = async () => {
     const q = manualLyricsQuery.trim();
     if (!q || !currentTrack) return;
-    lineYMapRef.current = {};
+    lineLayoutMapRef.current = {};
+    scrollYRef.current = 0;
+    updateFollowMode('auto');
     setLyricsState((prev) => ({ ...prev, loading: true }));
     const res = await fetchLyrics({
       videoID: currentTrack.videoID,
@@ -125,6 +173,20 @@ export default function FullPlayerModal({
       manualQuery: q,
     });
     setLyricsState({ loading: false, ...res });
+    if (res.found) setShowLyricsPicker(false);
+  };
+
+  const handleSelectLyricsCandidate = (cand) => {
+    if (!cand?.raw || !currentTrack) return;
+    lineLayoutMapRef.current = {};
+    scrollYRef.current = 0;
+    updateFollowMode('auto');
+    const formatted = formatCandidateLyrics(cand.raw, currentTrack.title, currentTrack.artist);
+    setLyricsState((prev) => ({
+      ...prev,
+      ...formatted,
+    }));
+    setShowLyricsPicker(false);
   };
 
   const activeLyricIndex = useMemo(() => {
@@ -140,14 +202,81 @@ export default function FullPlayerModal({
     return idx;
   }, [lyricsState.synced, lyricsState.lines, positionSec]);
 
+  const scrollToLyricIndex = (idx, animated = true) => {
+    const layout = lineLayoutMapRef.current[idx];
+    if (!layout || !lyricsScrollRef.current?.scrollTo) return;
+    const vh = viewportHeightRef.current || 380;
+    const targetY = Math.max(0, layout.y - vh * 0.36);
+    programmaticScrollUntilRef.current = Date.now() + 650;
+    lyricsScrollRef.current.scrollTo({ y: targetY, animated });
+  };
+
+  // 현재 가사 줄이 현재 뷰포트 범위 안에 있는지 검사
+  const isLyricInViewport = (idx, padding = 16) => {
+    const layout = lineLayoutMapRef.current[idx];
+    const vh = viewportHeightRef.current;
+    if (!layout || vh <= 0) return true;
+    const top = scrollYRef.current;
+    const bottom = top + vh;
+    const lineTop = layout.y;
+    const lineBottom = layout.y + (layout.height || 36);
+    return lineBottom >= top + padding && lineTop <= bottom - padding;
+  };
+
+  // 스포티파이식 자동 스크롤 제어
   useEffect(() => {
-    if (subView !== 'lyrics' || activeLyricIndex < 0) return;
-    if (Date.now() < userScrollingUntilRef.current) return;
-    const y = lineYMapRef.current[activeLyricIndex];
-    if (typeof y === 'number' && lyricsScrollRef.current?.scrollTo) {
-      lyricsScrollRef.current.scrollTo({ y: Math.max(0, y - 150), animated: true });
+    if (subView !== 'lyrics' || showLyricsPicker || activeLyricIndex < 0) return;
+
+    if (followModeRef.current === 'auto') {
+      scrollToLyricIndex(activeLyricIndex, true);
+      return;
     }
-  }, [activeLyricIndex, subView]);
+
+    // 사용자가 현재 가사가 보이는 화면 범위로 되돌려 놓은 상태에서,
+    // 노래가 진행되어 현재 가사가 화면 범위를 벗어나면 자동으로 다시 추적(auto) 활성화
+    if (followModeRef.current === 'manual_in_view') {
+      if (!isLyricInViewport(activeLyricIndex, 36)) {
+        updateFollowMode('auto');
+        scrollToLyricIndex(activeLyricIndex, true);
+      }
+    }
+  }, [activeLyricIndex, subView, showLyricsPicker]);
+
+  const handleLyricsScroll = (e) => {
+    const y = e.nativeEvent.contentOffset.y;
+    scrollYRef.current = y;
+
+    // 코드에 의한 자동 스크롤 애니메이션 중에는 수동 모드로 바꾸지 않음
+    if (Date.now() < programmaticScrollUntilRef.current) return;
+    if (!lyricsState.synced || activeLyricIndex < 0) return;
+
+    const inView = isLyricInViewport(activeLyricIndex, 14);
+    if (inView) {
+      // 사용자가 현재 가사 범위로 되돌림 -> 화면을 벗어나면 다시 auto로 붙음
+      if (followModeRef.current !== 'auto') {
+        updateFollowMode('manual_in_view');
+      }
+    } else {
+      // 사용자가 현재 가사를 벗어나 미리보기 중 -> 자동 고정 해제
+      updateFollowMode('manual_away');
+    }
+  };
+
+  const handleUserScrollInterrupt = () => {
+    // PC 휠 / 모바일 터치 시작 시 자동 스크롤 보호 시간을 즉시 해제해 사용자 조작에 즉각 반응
+    programmaticScrollUntilRef.current = 0;
+  };
+
+  const handleApplyCustomSleep = () => {
+    const h = parseInt(customHours || '0', 10) || 0;
+    const m = parseInt(customMinutes || '0', 10) || 0;
+    const totalMin = Math.min(h * 60 + m, 1440);
+    if (totalMin <= 0) return;
+    onSetSleepTimer('timer', totalMin);
+    setCustomHours('');
+    setCustomMinutes('');
+    setSubView('player');
+  };
 
   const repeatBadge = repeatMode === 'one' ? '1' : repeatMode === 'all' ? 'ALL' : null;
   const totalUpcomingCount = manualQueue.length + autoQueue.length;
@@ -203,9 +332,21 @@ export default function FullPlayerModal({
                   <Text style={styles.subSubtitle} numberOfLines={1}>
                     {currentTrack.artist}
                     {lyricsState.synced ? ' · 실시간 싱크' : ''}
+                    {lyricsState.lang ? ` · ${lyricsState.lang}` : ''}
                   </Text>
                 </View>
-                <TouchableOpacity onPress={() => setSubView('player')}>
+
+                <TouchableOpacity
+                  style={styles.lyricSwitchBtn}
+                  onPress={() => setShowLyricsPicker((prev) => !prev)}
+                >
+                  <Ionicons name="swap-horizontal" size={14} color="#E4E4E7" />
+                  <Text style={styles.lyricSwitchText}>
+                    {showLyricsPicker ? '가사 보기' : '변경'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity onPress={() => setSubView('player')} style={{ marginLeft: 10 }}>
                   <Text style={styles.doneText}>닫기</Text>
                 </TouchableOpacity>
               </View>
@@ -215,14 +356,23 @@ export default function FullPlayerModal({
                   <ActivityIndicator size="large" color="#FF2D55" />
                   <Text style={styles.centerHint}>가사를 불러오는 중...</Text>
                 </View>
-              ) : !lyricsState.found ? (
-                <View style={styles.centerBox}>
-                  <Ionicons name="document-text-outline" size={40} color="rgba(255,255,255,0.3)" />
-                  <Text style={styles.centerHint}>자동 매칭된 가사를 찾지 못했습니다</Text>
+              ) : showLyricsPicker || !lyricsState.found ? (
+                /* 가사 버전 수동 선택 및 재검색 화면 (오매칭/언어 보완 장치) */
+                <ScrollView
+                  showsVerticalScrollIndicator={false}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ paddingBottom: 24 }}
+                >
+                  {!lyricsState.found && (
+                    <Text style={[styles.centerHint, { marginTop: 8, marginBottom: 12 }]}>
+                      자동 매칭된 가사를 찾지 못했습니다. 직접 검색해 보세요.
+                    </Text>
+                  )}
+
                   <View style={styles.manualLyricBar}>
                     <TextInput
                       style={styles.manualLyricInput}
-                      placeholder="가수명 + 곡제목 직접 입력"
+                      placeholder="가수명 + 곡제목 (예: 아이유 밤편지)"
                       placeholderTextColor="#8E8E93"
                       value={manualLyricsQuery}
                       onChangeText={setManualLyricsQuery}
@@ -235,47 +385,104 @@ export default function FullPlayerModal({
                       <Text style={styles.manualLyricBtnText}>검색</Text>
                     </TouchableOpacity>
                   </View>
-                </View>
-              ) : (
-                <ScrollView
-                  ref={lyricsScrollRef}
-                  showsVerticalScrollIndicator={false}
-                  contentContainerStyle={{ paddingVertical: 20, paddingBottom: 140 }}
-                  onScrollBeginDrag={() => {
-                    userScrollingUntilRef.current = Date.now() + 4500;
-                  }}
-                >
-                  {lyricsState.lines.map((line, i) => {
-                    const isActive = lyricsState.synced && i === activeLyricIndex;
-                    const isPast = lyricsState.synced && i < activeLyricIndex;
-                    return (
-                      <TouchableOpacity
-                        key={`${i}_${line.timeSec}`}
-                        activeOpacity={lyricsState.synced ? 0.6 : 1}
-                        onLayout={(e) => {
-                          lineYMapRef.current[i] = e.nativeEvent.layout.y;
-                        }}
-                        onPress={() => {
-                          if (lyricsState.synced && typeof line.timeSec === 'number') {
-                            userScrollingUntilRef.current = 0;
-                            onSeek(line.timeSec);
-                          }
-                        }}
-                        style={styles.lyricLineWrap}
-                      >
-                        <Text
-                          style={[
-                            styles.lyricLineText,
-                            isActive && styles.lyricLineActive,
-                            isPast && styles.lyricLinePast,
-                          ]}
-                        >
-                          {line.text}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+
+                  {lyricsState.candidates?.length > 0 && (
+                    <View style={{ marginTop: 18 }}>
+                      <Text style={styles.queueSectionHeader}>
+                        검색된 다른 가사 후보 ({lyricsState.candidates.length})
+                      </Text>
+                      {lyricsState.candidates.map((cand, i) => {
+                        const selected = cand.id === lyricsState.selectedId;
+                        return (
+                          <TouchableOpacity
+                            key={`${cand.id}_${i}`}
+                            style={[styles.candRow, selected && styles.candRowActive]}
+                            onPress={() => handleSelectLyricsCandidate(cand)}
+                          >
+                            <View style={{ flex: 1 }}>
+                              <Text style={styles.candTitle} numberOfLines={1}>
+                                {cand.trackName}
+                              </Text>
+                              <Text style={styles.candMeta} numberOfLines={1}>
+                                {cand.artistName} · {cand.lang}
+                                {cand.synced ? ' · 싱크 지원' : ' · 일반 가사'}
+                              </Text>
+                            </View>
+                            {selected && (
+                              <Ionicons name="checkmark-circle" size={20} color="#FF2D55" />
+                            )}
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  )}
                 </ScrollView>
+              ) : (
+                <View
+                  style={{ flex: 1, position: 'relative' }}
+                  {...(IS_WEB ? { onWheel: handleUserScrollInterrupt } : {})}
+                >
+                  <ScrollView
+                    ref={lyricsScrollRef}
+                    showsVerticalScrollIndicator={false}
+                    scrollEventThrottle={16}
+                    onLayout={(e) => {
+                      viewportHeightRef.current = e.nativeEvent.layout.height;
+                    }}
+                    onScrollBeginDrag={handleUserScrollInterrupt}
+                    onScroll={handleLyricsScroll}
+                    contentContainerStyle={{ paddingVertical: 20, paddingBottom: 140 }}
+                  >
+                    {lyricsState.lines.map((line, i) => {
+                      const isActive = lyricsState.synced && i === activeLyricIndex;
+                      const isPast = lyricsState.synced && i < activeLyricIndex;
+                      return (
+                        <TouchableOpacity
+                          key={`${i}_${line.timeSec}`}
+                          activeOpacity={lyricsState.synced ? 0.6 : 1}
+                          onLayout={(e) => {
+                            lineLayoutMapRef.current[i] = {
+                              y: e.nativeEvent.layout.y,
+                              height: e.nativeEvent.layout.height,
+                            };
+                          }}
+                          onPress={() => {
+                            if (lyricsState.synced && typeof line.timeSec === 'number') {
+                              updateFollowMode('auto');
+                              onSeek(line.timeSec);
+                            }
+                          }}
+                          style={styles.lyricLineWrap}
+                        >
+                          <Text
+                            style={[
+                              styles.lyricLineText,
+                              isActive && styles.lyricLineActive,
+                              isPast && styles.lyricLinePast,
+                            ]}
+                          >
+                            {line.text}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+
+                  {/* 사용자가 현재 가사를 벗어나 스크롤했을 때만 표시되는 복귀 버튼 */}
+                  {lyricsState.synced && lyricFollowMode === 'manual_away' && activeLyricIndex >= 0 && (
+                    <TouchableOpacity
+                      style={styles.resyncFab}
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        updateFollowMode('auto');
+                        scrollToLyricIndex(activeLyricIndex, true);
+                      }}
+                    >
+                      <Ionicons name="locate" size={15} color="#FFFFFF" />
+                      <Text style={styles.resyncFabText}>현재 가사로</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
               )}
 
               <View style={styles.miniLyricFooter}>
@@ -309,7 +516,6 @@ export default function FullPlayerModal({
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={{ paddingBottom: 32 }}
               >
-                {/* 1. 지금 재생 중 */}
                 <Text style={styles.queueSectionHeader}>지금 재생 중</Text>
                 <View style={styles.nowPlayingCard}>
                   <View style={styles.queueThumbFrame}>
@@ -331,7 +537,6 @@ export default function FullPlayerModal({
                   />
                 </View>
 
-                {/* 2. 다음 재생 목록 (수동 예약 우선순위 큐) */}
                 {manualQueue.length > 0 && (
                   <View style={styles.queueSectionBlock}>
                     <View style={styles.queueSectionHeaderRow}>
@@ -380,7 +585,6 @@ export default function FullPlayerModal({
                   </View>
                 )}
 
-                {/* 3. 추천 대기열 (자동 추천 20곡 또는 일반 목록) */}
                 <View style={styles.queueSectionBlock}>
                   <View style={styles.queueSectionHeaderRow}>
                     <Text style={styles.queueSectionHeader}>
@@ -464,7 +668,7 @@ export default function FullPlayerModal({
               </ScrollView>
             </View>
           ) : subView === 'sleep' ? (
-            /* 취침 타이머 뷰 */
+            /* 취침 타이머 뷰 (수동 조작 + 2시간~12시간 단축 버튼) */
             <View style={styles.subContainer}>
               <View style={styles.subHeader}>
                 <Text style={styles.subTitle}>취침 타이머</Text>
@@ -472,19 +676,95 @@ export default function FullPlayerModal({
                   <Text style={styles.doneText}>닫기</Text>
                 </TouchableOpacity>
               </View>
-              {SLEEP_OPTIONS.map((opt) => (
-                <TouchableOpacity
-                  key={opt.label}
-                  style={styles.sleepRow}
-                  onPress={() => {
-                    onSetSleepTimer(opt.mode, opt.minutes);
-                    setSubView('player');
-                  }}
-                >
-                  <Ionicons name={opt.icon} size={20} color="#FF2D55" />
-                  <Text style={styles.sleepText}>{opt.label}</Text>
-                </TouchableOpacity>
-              ))}
+
+              <ScrollView
+                showsVerticalScrollIndicator={false}
+                keyboardShouldPersistTaps="handled"
+                contentContainerStyle={{ paddingBottom: 28 }}
+              >
+                {/* 현재 작동 중인 타이머 실시간 상태 및 -10/+10분 미세 조작 */}
+                {sleepMode === 'timer' && sleepRemainSec > 0 && (
+                  <View style={styles.activeSleepCard}>
+                    <Text style={styles.activeSleepTime}>{formatCountdown(sleepRemainSec)}</Text>
+                    <View style={styles.sleepAdjustRow}>
+                      <TouchableOpacity
+                        style={styles.adjustBtn}
+                        onPress={() => onAdjustSleepTimer(-10)}
+                      >
+                        <Text style={styles.adjustBtnText}>-10분</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.adjustBtn}
+                        onPress={() => onAdjustSleepTimer(10)}
+                      >
+                        <Text style={styles.adjustBtnText}>+10분</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.adjustBtn, styles.adjustOffBtn]}
+                        onPress={() => onSetSleepTimer('off', 0)}
+                      >
+                        <Text style={[styles.adjustBtnText, { color: '#FF453A' }]}>해제</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                )}
+
+                {/* 수동 시간 직접 입력 */}
+                <Text style={styles.queueSectionHeader}>직접 시간 설정</Text>
+                <View style={styles.customSleepRow}>
+                  <TextInput
+                    style={styles.sleepNumInput}
+                    placeholder="0"
+                    placeholderTextColor="#6E6E73"
+                    keyboardType="number-pad"
+                    maxLength={2}
+                    value={customHours}
+                    onChangeText={(t) => setCustomHours(t.replace(/[^0-9]/g, ''))}
+                  />
+                  <Text style={styles.sleepUnitText}>시간</Text>
+
+                  <TextInput
+                    style={styles.sleepNumInput}
+                    placeholder="30"
+                    placeholderTextColor="#6E6E73"
+                    keyboardType="number-pad"
+                    maxLength={3}
+                    value={customMinutes}
+                    onChangeText={(t) => setCustomMinutes(t.replace(/[^0-9]/g, ''))}
+                    onSubmitEditing={handleApplyCustomSleep}
+                  />
+                  <Text style={styles.sleepUnitText}>분</Text>
+
+                  <TouchableOpacity style={styles.sleepApplyBtn} onPress={handleApplyCustomSleep}>
+                    <Text style={styles.sleepApplyText}>적용</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {/* 단축 버튼 (끄기 / 곡 끝까지 / 15·30·60분 / 2~12시간 2시간 단위) */}
+                <Text style={[styles.queueSectionHeader, { marginTop: 18 }]}>단축 설정</Text>
+                <View style={styles.sleepGrid}>
+                  {SLEEP_SHORTCUTS.map((opt) => (
+                    <TouchableOpacity
+                      key={opt.label}
+                      style={[
+                        styles.sleepChip,
+                        opt.mode === 'off' && styles.sleepChipMuted,
+                      ]}
+                      onPress={() => {
+                        onSetSleepTimer(opt.mode, opt.minutes);
+                        setSubView('player');
+                      }}
+                    >
+                      <Ionicons
+                        name={opt.icon}
+                        size={16}
+                        color={opt.mode === 'off' ? '#8E8E93' : '#FF2D55'}
+                      />
+                      <Text style={styles.sleepChipText}>{opt.label}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
             </View>
           ) : (
             /* 메인 플레이어 뷰 */
@@ -499,10 +779,7 @@ export default function FullPlayerModal({
 
               <View style={styles.metaRow}>
                 <View style={{ flex: 1, marginRight: 10 }}>
-                  <MarqueeText
-                    text={currentTrack.title}
-                    style={styles.trackTitle}
-                  />
+                  <MarqueeText text={currentTrack.title} style={styles.trackTitle} />
                   <Text style={styles.trackArtist} numberOfLines={1}>
                     {currentTrack.artist}
                   </Text>
@@ -579,7 +856,6 @@ export default function FullPlayerModal({
                 </TouchableOpacity>
               </View>
 
-              {/* 하단 3단 유틸리티 바 */}
               <View style={styles.bottomActions}>
                 <TouchableOpacity
                   style={styles.bottomBtn}
@@ -608,9 +884,7 @@ export default function FullPlayerModal({
                   onPress={() => setSubView('queue')}
                 >
                   <Ionicons name="list" size={19} color="rgba(255,255,255,0.72)" />
-                  <Text style={styles.bottomBtnText}>
-                    대기열 ({totalUpcomingCount})
-                  </Text>
+                  <Text style={styles.bottomBtnText}>대기열 ({totalUpcomingCount})</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -802,6 +1076,20 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '600',
   },
+  lyricSwitchBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 12,
+  },
+  lyricSwitchText: {
+    color: '#E4E4E7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
   centerBox: {
     flex: 1,
     alignItems: 'center',
@@ -818,7 +1106,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     width: '100%',
     gap: 8,
-    marginTop: 18,
+    marginTop: 6,
   },
   manualLyricInput: {
     flex: 1,
@@ -828,6 +1116,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     height: 40,
     fontSize: 14,
+    ...(IS_WEB ? { outlineStyle: 'none' } : {}),
   },
   manualLyricBtn: {
     backgroundColor: '#FF2D55',
@@ -836,6 +1125,20 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   manualLyricBtnText: { color: '#FFF', fontWeight: '700', fontSize: 13 },
+  candRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 11,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255,255,255,0.08)',
+  },
+  candRowActive: {
+    backgroundColor: 'rgba(255, 45, 85, 0.14)',
+  },
+  candTitle: { color: '#FFFFFF', fontSize: 14, fontWeight: '600' },
+  candMeta: { color: 'rgba(255,255,255,0.55)', fontSize: 12, marginTop: 2 },
   lyricLineWrap: {
     paddingVertical: 9,
   },
@@ -852,6 +1155,27 @@ const styles = StyleSheet.create({
   },
   lyricLinePast: {
     color: 'rgba(255, 255, 255, 0.3)',
+  },
+  resyncFab: {
+    position: 'absolute',
+    right: 6,
+    bottom: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(255, 45, 85, 0.92)',
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 18,
+    shadowColor: '#000',
+    shadowOpacity: 0.4,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  resyncFabText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '700',
   },
   miniLyricFooter: {
     flexDirection: 'row',
@@ -885,7 +1209,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     letterSpacing: 0.2,
-    marginBottom: 6,
+    marginBottom: 8,
   },
   clearQueueText: {
     color: '#FF2D55',
@@ -988,17 +1312,93 @@ const styles = StyleSheet.create({
   queueIconBtn: {
     padding: 7,
   },
-  sleepRow: {
+  activeSleepCard: {
+    backgroundColor: 'rgba(255, 45, 85, 0.14)',
+    borderRadius: 14,
+    padding: 14,
+    marginBottom: 18,
+    alignItems: 'center',
+  },
+  activeSleepTime: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+    marginBottom: 10,
+  },
+  sleepAdjustRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  adjustBtn: {
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  adjustOffBtn: {
+    backgroundColor: 'rgba(255, 69, 58, 0.16)',
+  },
+  adjustBtnText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  customSleepRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    paddingVertical: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: 'rgba(255, 255, 255, 0.1)',
+    gap: 8,
   },
-  sleepText: {
+  sleepNumInput: {
+    width: 60,
+    height: 42,
+    backgroundColor: 'rgba(255,255,255,0.1)',
     color: '#FFFFFF',
+    borderRadius: 10,
+    textAlign: 'center',
     fontSize: 16,
-    fontWeight: '500',
+    fontWeight: '700',
+    ...(IS_WEB ? { outlineStyle: 'none' } : {}),
+  },
+  sleepUnitText: {
+    color: 'rgba(255,255,255,0.75)',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  sleepApplyBtn: {
+    marginLeft: 'auto',
+    backgroundColor: '#FF2D55',
+    paddingHorizontal: 16,
+    height: 42,
+    borderRadius: 10,
+    justifyContent: 'center',
+  },
+  sleepApplyText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  sleepGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  sleepChip: {
+    width: '48%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    paddingVertical: 13,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+  },
+  sleepChipMuted: {
+    backgroundColor: 'rgba(255,255,255,0.04)',
+  },
+  sleepChipText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '600',
   },
 });

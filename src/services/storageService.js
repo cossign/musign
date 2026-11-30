@@ -68,6 +68,23 @@ export async function createPlaylist(name) {
   return ok ? updated : current;
 }
 
+export async function renamePlaylist(playlistId, newName) {
+  const trimmed = (newName || '').trim();
+  if (!playlistId || !trimmed) return getPlaylists();
+  const current = await getPlaylists();
+  const updated = current.map((p) => (p.id === playlistId ? { ...p, name: trimmed } : p));
+  const ok = await writeJson(PLAYLISTS_KEY, updated);
+  return ok ? updated : current;
+}
+
+export async function updatePlaylistTracks(playlistId, nextTracks) {
+  if (!playlistId || !Array.isArray(nextTracks)) return getPlaylists();
+  const current = await getPlaylists();
+  const updated = current.map((p) => (p.id === playlistId ? { ...p, tracks: nextTracks } : p));
+  const ok = await writeJson(PLAYLISTS_KEY, updated);
+  return ok ? updated : current;
+}
+
 export async function deletePlaylist(playlistId) {
   const current = await getPlaylists();
   const updated = current.filter((p) => p.id !== playlistId);
@@ -134,6 +151,11 @@ export async function addRecentlyPlayed(track) {
   const updated = [track, ...current.filter((t) => t.videoID !== track.videoID)].slice(0, 20);
   await writeJson(RECENTLY_PLAYED_KEY, updated);
   return updated;
+}
+
+export async function clearRecentlyPlayed() {
+  await writeJson(RECENTLY_PLAYED_KEY, []);
+  return [];
 }
 
 // 5. 마지막 재생 세션 저장 및 복원

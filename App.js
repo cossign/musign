@@ -27,6 +27,8 @@ import {
   toggleSavedTrack,
   getPlaylists,
   createPlaylist,
+  renamePlaylist,
+  updatePlaylistTracks,
   deletePlaylist,
   toggleTrackInPlaylist,
   getRecentSearches,
@@ -35,6 +37,7 @@ import {
   clearRecentSearches,
   getRecentlyPlayed,
   addRecentlyPlayed,
+  clearRecentlyPlayed,
   getLastPlaybackState,
   saveLastPlaybackState,
 } from './src/services/storageService';
@@ -51,11 +54,23 @@ import TrackRow from './src/components/TrackRow';
 import MarqueeText from './src/components/MarqueeText';
 import FullPlayerModal from './src/components/FullPlayerModal';
 import PlaylistPickerModal from './src/components/PlaylistPickerModal';
+import PlaylistSettingsModal from './src/components/PlaylistSettingsModal';
 
 const IS_WEB = Platform.OS === 'web';
 const WebView = IS_WEB ? null : require('react-native-webview').WebView;
 const SILENCE_ASSET = require('./assets/silence.wav');
 const TARGET_AUTO_COUNT = 20;
+
+function formatSleepLabel(sleepMode, sleepRemainSec) {
+  if (sleepMode === 'endOfTrack') return '곡 종료 후';
+  if (sleepMode !== 'timer' || sleepRemainSec <= 0) return null;
+  if (sleepRemainSec < 60) return `${sleepRemainSec}초`;
+  const totalMin = Math.ceil(sleepRemainSec / 60);
+  if (totalMin < 60) return `${totalMin}분`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('search'); // 'search' | 'library' | 'playlists'
@@ -68,12 +83,14 @@ export default function App() {
 
   const [savedTracks, setSavedTracks] = useState([]);
   const [playlists, setPlaylists] = useState([]);
+  const [playlistSortMode, setPlaylistSortMode] = useState('newest'); // 'newest' | 'name' | 'count'
+  const [isPlaylistSettingsOpen, setIsPlaylistSettingsOpen] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [pickerTrack, setPickerTrack] = useState(null);
   const [toastText, setToastText] = useState('');
 
-  // 스포티파이식 3단 큐 상태: currentTrack + manualQueue(우선 예약) + autoQueue(추천/목록 20곡)
+  // 스포티파이식 3단 큐 상태
   const [currentTrack, setCurrentTrack] = useState(null);
   const [manualQueue, setManualQueue] = useState([]);
   const [autoQueue, setAutoQueue] = useState([]);
@@ -147,6 +164,18 @@ export default function App() {
     () => new Set(savedTracks.map((t) => t.videoID)),
     [savedTracks]
   );
+
+  const sortedPlaylists = useMemo(() => {
+    const copy = [...playlists];
+    if (playlistSortMode === 'name') {
+      copy.sort((a, b) => (a.name || '').localeCompare(b.name || '', 'ko'));
+    } else if (playlistSortMode === 'count') {
+      copy.sort((a, b) => (b.tracks?.length || 0) - (a.tracks?.length || 0));
+    } else {
+      copy.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    }
+    return copy;
+  }, [playlists, playlistSortMode]);
 
   const markSeenRadioId = (videoID) => {
     if (!videoID) return;
@@ -375,7 +404,6 @@ export default function App() {
     pendingRefillTrackIdRef.current = null;
   };
 
-  // 추천 대기열 보충 (최대 3회 반복 탐색으로 항상 20곡을 확실하게 채움, 재생 로딩 후순위 실행)
   const refillAutoQueue = useCallback(async ({ forceReset = false, silent = true } = {}) => {
     if (!autoplayRef.current && !forceReset) return;
     if (isRefillingRef.current) return;
@@ -416,7 +444,6 @@ export default function App() {
 
         const additions = [];
 
-        // 1) 메모리 예비 버퍼에서 먼저 꺼내기
         if (relatedPoolRef.current.length > 0) {
           const restPool = [];
           for (const cand of relatedPoolRef.current) {
@@ -430,7 +457,6 @@ export default function App() {
           relatedPoolRef.current = restPool;
         }
 
-        // 2) 여전히 부족하면 시드 곡을 바꿔가며 다중 홉 추천 조회
         if (additions.length < needed) {
           const seedTrack =
             attempt === 0 && currentAuto.length > 0
@@ -472,7 +498,6 @@ export default function App() {
             autoplayRef.current
           );
         } else {
-          // 더 이상 새로운 곡이 없으면 루프 종료
           break;
         }
       }
@@ -488,7 +513,6 @@ export default function App() {
     }
   }, [showToast]);
 
-  // 오디오 재생이 실제로 시작된 직후에 추천 대기열 보충 (재생 속도 100% 우선)
   const onPlaybackStarted = () => {
     const activeId = currentTrackRef.current?.videoID;
     if (!activeId || pendingRefillTrackIdRef.current !== activeId) return;
@@ -523,7 +547,7 @@ export default function App() {
       if (!watchdogRetriedRef.current) {
         watchdogRetriedRef.current = true;
         webViewLoadedRef.current = false;
-        setWebViewUrl(`https://m.youtube.com/watch?v=${track.videoID}&retry=${Date.now()}`);
+        setWebViewUrl(`[https://m.youtube.com/watch?v=$](https://m.youtube.com/watch?v=$){track.videoID}&retry=${Date.now()}`);
         setWebViewKey((k) => k + 1);
       } else {
         setIsLoadingAudio(false);
@@ -592,23 +616,21 @@ export default function App() {
       spaFallbackTimerRef.current = setTimeout(() => {
         if (currentTrackRef.current?.videoID === track.videoID) {
           webViewLoadedRef.current = false;
-          setWebViewUrl(`https://m.youtube.com/watch?v=${track.videoID}`);
+          setWebViewUrl(`[https://m.youtube.com/watch?v=$](https://m.youtube.com/watch?v=$){track.videoID}`);
         }
       }, 2800);
       return;
     }
 
     webViewLoadedRef.current = false;
-    setWebViewUrl(`https://m.youtube.com/watch?v=${track.videoID}`);
+    setWebViewUrl(`[https://m.youtube.com/watch?v=$](https://m.youtube.com/watch?v=$){track.videoID}`);
   };
 
-  // 다음 곡 진행 (수동 예약 대기열 최우선 -> 추천/일반 대기열 순차 소비)
   const advanceToNextTrack = () => {
     if (currentTrackRef.current) {
       playHistoryRef.current = [...playHistoryRef.current, currentTrackRef.current].slice(-30);
     }
 
-    // 1순위: 수동 예약 대기열(다음 재생 목록)
     if (manualQueueRef.current.length > 0) {
       const [nextManual, ...restManual] = manualQueueRef.current;
       manualQueueRef.current = restManual;
@@ -617,10 +639,8 @@ export default function App() {
       return true;
     }
 
-    // 2순위: 추천 대기열 또는 일반 목록
     if (autoQueueRef.current.length > 0) {
       const [nextAuto, ...restAuto] = autoQueueRef.current;
-      // 일반 목록에서 전체 반복('all')이 켜져 있으면 방금 들은 곡을 맨 뒤로 순환
       const updatedAuto =
         !autoplayRef.current && repeatRef.current === 'all' && currentTrackRef.current
           ? [...restAuto, currentTrackRef.current]
@@ -635,7 +655,6 @@ export default function App() {
     return false;
   };
 
-  // 추천 대기열에서 N번 곡(0-indexed idx) 선택 시: 앞선 (idx+1)곡 제거 후 재생 & 재생 시작 후 동일 개수 보충
   const jumpInAutoQueue = (idx) => {
     const q = autoQueueRef.current;
     if (idx < 0 || idx >= q.length) return;
@@ -660,7 +679,6 @@ export default function App() {
     loadAndPlay(picked);
   };
 
-  // 수동 예약 대기열에서 특정 곡 선택
   const jumpInManualQueue = (idx) => {
     const q = manualQueueRef.current;
     if (idx < 0 || idx >= q.length) return;
@@ -700,7 +718,6 @@ export default function App() {
     }
   };
 
-  // 보관함/플레이리스트 재생: 수동 예약은 유지하고 나머지 목록을 autoQueue로 배치
   const playTrackFromList = useCallback((track, list, shuffleStart = false) => {
     let targetList = [...list];
     let targetIdx = targetList.findIndex((t) => t.videoID === track.videoID);
@@ -721,7 +738,6 @@ export default function App() {
     loadAndPlay(targetList[targetIdx]);
   }, []);
 
-  // 검색/다시 듣기 재생: 즉시 재생 후 추천 대기열 20곡 자동 채우기
   const playTrackWithRadio = useCallback((track) => {
     if (currentTrackRef.current && currentTrackRef.current.videoID !== track.videoID) {
       playHistoryRef.current = [...playHistoryRef.current, currentTrackRef.current].slice(-30);
@@ -736,7 +752,6 @@ export default function App() {
     loadAndPlay(track);
   }, []);
 
-  // 수동 대기열 추가 (추천 대기열보다 우선순위로 재생됨)
   const addToManualQueue = useCallback((track) => {
     if (!currentTrackRef.current) {
       playTrackWithRadio(track);
@@ -847,7 +862,6 @@ export default function App() {
       const prevTrack = history[history.length - 1];
       playHistoryRef.current = history.slice(0, -1);
 
-      // 현재 재생하던 곡을 다시 최우선 다음 곡으로 되돌려 흐름 유지
       if (manualQueueRef.current.length > 0) {
         const nextManual = [currentTrackRef.current, ...manualQueueRef.current];
         manualQueueRef.current = nextManual;
@@ -959,10 +973,23 @@ export default function App() {
 
   const handleSetSleepTimer = (mode, minutes) => {
     setSleepMode(mode);
-    setSleepRemainSec(mode === 'timer' ? minutes * 60 : 0);
+    const totalSec = mode === 'timer' ? Math.max(1, Math.round(minutes)) * 60 : 0;
+    setSleepRemainSec(totalSec);
     if (mode === 'off') showToast('취침 타이머 해제');
     else if (mode === 'endOfTrack') showToast('현재 곡이 끝나면 정지됩니다');
-    else showToast(`${minutes}분 뒤 재생이 종료됩니다`);
+    else showToast(`${formatSleepLabel('timer', totalSec)} 뒤 재생이 종료됩니다`);
+  };
+
+  const handleAdjustSleepTimer = (deltaMinutes) => {
+    setSleepRemainSec((prev) => {
+      const next = prev + deltaMinutes * 60;
+      if (next <= 0) {
+        setSleepMode('off');
+        showToast('취침 타이머 해제');
+        return 0;
+      }
+      return Math.min(next, 24 * 3600);
+    });
   };
 
   const handleWebViewMessage = (event) => {
@@ -973,7 +1000,7 @@ export default function App() {
         if (!msg.ok && currentTrackRef.current?.videoID === msg.videoID) {
           clearTimeout(spaFallbackTimerRef.current);
           webViewLoadedRef.current = false;
-          setWebViewUrl(`https://m.youtube.com/watch?v=${msg.videoID}`);
+          setWebViewUrl(`[https://m.youtube.com/watch?v=$](https://m.youtube.com/watch?v=$){msg.videoID}`);
         }
         return;
       }
@@ -1036,7 +1063,7 @@ export default function App() {
   const handleShouldStartLoad = (request) => {
     const url = request.url || '';
     if (url.startsWith('about:blank')) return true;
-    if (!url.includes('youtube.com/watch')) return true;
+    if (!url.includes('[youtube.com/watch](https://youtube.com/watch)')) return true;
     const targetId = currentTrackRef.current?.videoID;
     return !targetId || url.includes(`v=${targetId}`);
   };
@@ -1052,6 +1079,20 @@ export default function App() {
     const updated = await createPlaylist(name);
     setPlaylists(updated);
     showToast(`'${name.trim()}' 생성됨`);
+  };
+
+  const handleRenamePlaylist = async (playlistId, newName) => {
+    const updated = await renamePlaylist(playlistId, newName);
+    setPlaylists(updated);
+    showToast('플레이리스트 이름이 변경되었습니다');
+  };
+
+  const handleShuffleSavePlaylist = async (pl) => {
+    if (!pl?.tracks || pl.tracks.length < 2) return;
+    const shuffled = [...pl.tracks].sort(() => Math.random() - 0.5);
+    const updated = await updatePlaylistTracks(pl.id, shuffled);
+    setPlaylists(updated);
+    showToast('곡 순서를 섞어 저장했습니다');
   };
 
   const handleDeletePlaylist = (pl) => {
@@ -1089,13 +1130,7 @@ export default function App() {
     }
   }, [handleToggleTrackInPlaylist, showToast]);
 
-  const sleepTimerLabel =
-    sleepMode === 'endOfTrack'
-      ? '곡 종료 후'
-      : sleepMode === 'timer' && sleepRemainSec > 0
-      ? `${Math.ceil(sleepRemainSec / 60)}분`
-      : null;
-
+  const sleepTimerLabel = formatSleepLabel(sleepMode, sleepRemainSec);
   const progressRatio = Math.min(Math.max(positionSec / Math.max(durationSec, 1), 0), 1);
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId) || null;
   const currentVideoID = currentTrack?.videoID || null;
@@ -1201,6 +1236,16 @@ export default function App() {
 
             {activeTab === 'library' && savedTracks.length > 0 && (
               <Text style={styles.headerCount}>{savedTracks.length}곡</Text>
+            )}
+
+            {/* 플레이리스트 상단 설정 버튼 */}
+            {activeTab === 'playlists' && (
+              <TouchableOpacity
+                style={styles.headerIconBtn}
+                onPress={() => setIsPlaylistSettingsOpen(true)}
+              >
+                <Ionicons name="settings-outline" size={23} color="#E4E4E7" />
+              </TouchableOpacity>
             )}
           </View>
 
@@ -1401,14 +1446,14 @@ export default function App() {
                     </TouchableOpacity>
                   </View>
 
-                  {playlists.length === 0 ? (
+                  {sortedPlaylists.length === 0 ? (
                     <View style={styles.emptyBox}>
                       <Ionicons name="albums-outline" size={44} color="#3A3A3C" />
                       <Text style={styles.emptyText}>나만의 플레이리스트를 만들어 보세요</Text>
                     </View>
                   ) : (
                     <FlatList
-                      data={playlists}
+                      data={sortedPlaylists}
                       keyExtractor={(item) => item.id}
                       showsVerticalScrollIndicator={false}
                       contentContainerStyle={{ paddingBottom: currentTrack ? 168 : 96 }}
@@ -1491,7 +1536,7 @@ export default function App() {
             </View>
           ) : null}
 
-          {/* 하단 플로팅 미니 플레이어 (긴 제목 자동 슬라이드 적용) */}
+          {/* 하단 플로팅 미니 플레이어 */}
           {currentTrack && (
             <TouchableOpacity
               style={styles.miniPlayer}
@@ -1589,6 +1634,8 @@ export default function App() {
           manualQueue={manualQueue}
           autoQueue={autoQueue}
           isSaved={currentTrack ? savedIdSet.has(currentTrack.videoID) : false}
+          sleepMode={sleepMode}
+          sleepRemainSec={sleepRemainSec}
           sleepTimerLabel={sleepTimerLabel}
           isLoadingRelated={isLoadingRelated}
           onTogglePlayPause={togglePlayPause}
@@ -1624,6 +1671,7 @@ export default function App() {
           onRemoveAutoIndex={handleRemoveAutoIndex}
           onPromoteAutoToManual={handlePromoteAutoToManual}
           onSetSleepTimer={handleSetSleepTimer}
+          onAdjustSleepTimer={handleAdjustSleepTimer}
           onReloadEngine={() => {
             if (currentTrack) {
               loadAndPlay(currentTrack, true);
@@ -1644,6 +1692,28 @@ export default function App() {
           onClose={() => setPickerTrack(null)}
           onToggleTrackInPlaylist={handleToggleTrackInPlaylist}
           onCreatePlaylist={handleCreatePlaylist}
+        />
+
+        <PlaylistSettingsModal
+          visible={isPlaylistSettingsOpen}
+          activePlaylist={activePlaylist}
+          sortMode={playlistSortMode}
+          onChangeSortMode={(mode) => {
+            setPlaylistSortMode(mode);
+            showToast('정렬 기준이 변경되었습니다');
+          }}
+          onRenamePlaylist={handleRenamePlaylist}
+          onShuffleSavePlaylist={handleShuffleSavePlaylist}
+          onDeletePlaylist={handleDeletePlaylist}
+          onClearRecentSearches={async () => {
+            setRecentSearches(await clearRecentSearches());
+            showToast('최근 검색어를 비웠습니다');
+          }}
+          onClearRecentlyPlayed={async () => {
+            setRecentlyPlayed(await clearRecentlyPlayed());
+            showToast('다시 듣기 기록을 비웠습니다');
+          }}
+          onClose={() => setIsPlaylistSettingsOpen(false)}
         />
       </View>
     </View>
@@ -1681,7 +1751,7 @@ const styles = StyleSheet.create({
   },
   header: {
     flexDirection: 'row',
-    alignItems: 'baseline',
+    alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 18,
     paddingBottom: 12,
@@ -1691,6 +1761,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flex: 1,
     marginLeft: -6,
+    marginRight: 8,
   },
   headerTitle: {
     fontSize: 28,
@@ -1703,6 +1774,14 @@ const styles = StyleSheet.create({
     color: '#6E6E73',
     fontSize: 13,
     fontWeight: '600',
+  },
+  headerIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#18181B',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   content: { flex: 1, paddingHorizontal: 14 },
   searchBar: {
