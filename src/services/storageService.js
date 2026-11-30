@@ -6,6 +6,7 @@ const RECENT_SEARCHES_KEY = '@mymusic_recent_searches_v1';
 const LAST_PLAYBACK_KEY = '@mymusic_last_playback_v2';
 const RECENTLY_PLAYED_KEY = '@mymusic_recently_played_v1';
 const LYRICS_OFFSETS_KEY = '@mymusic_lyrics_offsets_v1';
+const APP_SETTINGS_KEY = '@mymusic_app_settings_v1';
 
 async function readJson(key, fallback) {
   try {
@@ -204,4 +205,19 @@ export async function saveLyricsOffset(videoID, offsetSec) {
     keys.slice(0, keys.length - 200).forEach((k) => delete next[k]);
   }
   await writeJson(LYRICS_OFFSETS_KEY, next);
+}
+
+// 7. 앱 설정 저장/조회 (lyrics 자동완성 등)
+export async function getAppSettings() {
+  const data = await readJson(APP_SETTINGS_KEY, {});
+  return {
+    autoLyricsSearch: Boolean(data?.autoLyricsSearch),
+  };
+}
+
+export async function saveAppSettings(patch) {
+  const current = await getAppSettings();
+  const next = { ...current, ...(patch || {}) };
+  await writeJson(APP_SETTINGS_KEY, next);
+  return next;
 }

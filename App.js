@@ -40,6 +40,8 @@ import {
   clearRecentlyPlayed,
   getLastPlaybackState,
   saveLastPlaybackState,
+  getAppSettings,
+  saveAppSettings,
 } from './src/services/storageService';
 import { YOUTUBE_DOM_CONTROLLER, toSafeJsLiteral } from './src/engine/youtubeInjectedScript';
 import {
@@ -85,6 +87,7 @@ export default function App() {
   const [playlists, setPlaylists] = useState([]);
   const [playlistSortMode, setPlaylistSortMode] = useState('newest'); // 'newest' | 'name' | 'count'
   const [isPlaylistSettingsOpen, setIsPlaylistSettingsOpen] = useState(false);
+  const [autoLyricsSearch, setAutoLyricsSearch] = useState(false);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState(null);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [pickerTrack, setPickerTrack] = useState(null);
@@ -140,6 +143,7 @@ export default function App() {
   const userPausedRef = useRef(false);
   const endedLockRef = useRef(false);
   const skipNextSuggestRef = useRef(false);
+  const autoLyricsSearchRef = useRef(false);
 
   const actionsRef = useRef({});
 
@@ -215,12 +219,13 @@ export default function App() {
         } catch {}
       }
 
-      const [saved, pls, recents, played, lastSession] = await Promise.all([
+      const [saved, pls, recents, played, lastSession, settings] = await Promise.all([
         getSavedTracks(),
         getPlaylists(),
         getRecentSearches(),
         getRecentlyPlayed(),
         getLastPlaybackState(),
+        getAppSettings(),
       ]);
 
       if (!mounted) return;
@@ -228,6 +233,8 @@ export default function App() {
       setPlaylists(pls);
       setRecentSearches(recents);
       setRecentlyPlayed(played);
+      autoLyricsSearchRef.current = Boolean(settings?.autoLyricsSearch);
+      setAutoLyricsSearch(Boolean(settings?.autoLyricsSearch));
 
       if (lastSession?.track) {
         setCurrentTrack(lastSession.track);
@@ -701,9 +708,13 @@ export default function App() {
     setQuery(target);
     setSuggestions([]);
     setIsSearching(true);
+    const searchQuery =
+      autoLyricsSearchRef.current && !/\blyrics\b/i.test(target)
+        ? `${target} lyrics`
+        : target;
     try {
       const [results, recents] = await Promise.all([
-        searchTracks(target),
+        searchTracks(searchQuery),
         addRecentSearch(target),
       ]);
       setSearchResults(results);
@@ -1698,6 +1709,14 @@ export default function App() {
           visible={isPlaylistSettingsOpen}
           activePlaylist={activePlaylist}
           sortMode={playlistSortMode}
+          autoLyricsSearch={autoLyricsSearch}
+          onToggleAutoLyricsSearch={async () => {
+            const next = !autoLyricsSearchRef.current;
+            autoLyricsSearchRef.current = next;
+            setAutoLyricsSearch(next);
+            await saveAppSettings({ autoLyricsSearch: next });
+            showToast(next ? 'lyrics 자동완성 켜짐' : 'lyrics 자동완성 꺼짐');
+          }}
           onChangeSortMode={(mode) => {
             setPlaylistSortMode(mode);
             showToast('정렬 기준이 변경되었습니다');

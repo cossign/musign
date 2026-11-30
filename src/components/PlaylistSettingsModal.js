@@ -5,6 +5,7 @@ import {
   Text,
   TouchableOpacity,
   TextInput,
+  Switch,
   Platform,
   StyleSheet,
 } from 'react-native';
@@ -22,6 +23,8 @@ export default function PlaylistSettingsModal({
   visible,
   activePlaylist,
   sortMode,
+  autoLyricsSearch,
+  onToggleAutoLyricsSearch,
   onChangeSortMode,
   onRenamePlaylist,
   onShuffleSavePlaylist,
@@ -99,7 +102,29 @@ export default function PlaylistSettingsModal({
             </View>
           ) : (
             <View>
-              <Text style={styles.sectionLabel}>플레이리스트 정렬</Text>
+              {/* 검색 편의 설정 */}
+              <Text style={styles.sectionLabel}>검색 설정</Text>
+              <TouchableOpacity
+                style={styles.toggleCard}
+                activeOpacity={0.8}
+                onPress={onToggleAutoLyricsSearch}
+              >
+                <View style={{ flex: 1, marginRight: 12 }}>
+                  <Text style={styles.toggleTitle}>lyrics 자동완성</Text>
+                  <Text style={styles.toggleDesc}>
+                    검색어 뒤에 자동으로 &apos; lyrics&apos;를 붙여 가사 영상 우선 검색
+                  </Text>
+                </View>
+                <Switch
+                  value={Boolean(autoLyricsSearch)}
+                  onValueChange={onToggleAutoLyricsSearch}
+                  trackColor={{ false: '#3A3A3C', true: '#FF2D55' }}
+                  thumbColor="#FFFFFF"
+                  ios_backgroundColor="#3A3A3C"
+                />
+              </TouchableOpacity>
+
+              <Text style={[styles.sectionLabel, { marginTop: 18 }]}>플레이리스트 정렬</Text>
               <View style={styles.sortGroup}>
                 {SORT_OPTIONS.map((opt) => {
                   const selected = sortMode === opt.key;
@@ -179,6 +204,26 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     marginBottom: 8,
+  },
+  toggleCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#262629',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+  },
+  toggleTitle: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  toggleDesc: {
+    color: '#8E8E93',
+    fontSize: 12,
+    marginTop: 3,
+    lineHeight: 16,
   },
   renameRow: {
     flexDirection: 'row',

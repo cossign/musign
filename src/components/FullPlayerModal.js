@@ -346,10 +346,13 @@ export default function FullPlayerModal({
             /* 실시간 싱크 가사 뷰 */
             <View style={styles.subContainer}>
               <View style={styles.subHeader}>
-                <View style={{ flex: 1, marginRight: 10 }}>
-                  <Text style={styles.subTitle} numberOfLines={1}>
-                    {currentTrack.title}
-                  </Text>
+                <View style={{ flex: 1, marginRight: 10, overflow: 'hidden' }}>
+                  <MarqueeText
+                    text={currentTrack.title}
+                    style={styles.subTitle}
+                    delay={500}
+                    speed={30}
+                  />
                   <Text style={styles.subSubtitle} numberOfLines={1}>
                     {lyricsState.found && lyricsState.trackName
                       ? `${lyricsState.trackName} · ${lyricsState.artistName}`
@@ -579,9 +582,12 @@ export default function FullPlayerModal({
                     <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.queueThumb} />
                   </View>
                   <View style={styles.queueInfo}>
-                    <Text style={styles.queueTitleActive} numberOfLines={1}>
-                      {currentTrack.title}
-                    </Text>
+                    <MarqueeText
+                      text={currentTrack.title}
+                      style={styles.queueTitleActive}
+                      delay={500}
+                      speed={28}
+                    />
                     <Text style={styles.queueArtist} numberOfLines={1}>
                       {currentTrack.artist}
                     </Text>
@@ -616,9 +622,12 @@ export default function FullPlayerModal({
                           <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
                         </View>
                         <View style={styles.queueInfo}>
-                          <Text style={styles.queueTitle} numberOfLines={1}>
-                            {item.title}
-                          </Text>
+                          <MarqueeText
+                            text={item.title}
+                            style={styles.queueTitle}
+                            delay={500}
+                            speed={28}
+                          />
                           <Text style={styles.queueArtist} numberOfLines={1}>
                             {item.artist} · {item.durationText}
                           </Text>
@@ -697,9 +706,12 @@ export default function FullPlayerModal({
                           <Image source={{ uri: item.thumbnailURL }} style={styles.queueThumb} />
                         </View>
                         <View style={styles.queueInfo}>
-                          <Text style={styles.queueTitle} numberOfLines={1}>
-                            {item.title}
-                          </Text>
+                          <MarqueeText
+                            text={item.title}
+                            style={styles.queueTitle}
+                            delay={500}
+                            speed={28}
+                          />
                           <Text style={styles.queueArtist} numberOfLines={1}>
                             {item.artist} · {item.durationText}
                           </Text>
@@ -1393,6 +1405,7 @@ const styles = StyleSheet.create({
   queueInfo: {
     flex: 1,
     marginLeft: 10,
+    overflow: 'hidden',
   },
   queueTitle: {
     color: '#FFFFFF',
