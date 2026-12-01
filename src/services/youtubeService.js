@@ -18,11 +18,12 @@ const INVIDIOUS_INSTANCES = [
 ];
 
 const SEARCH_TIMEOUT_MS = 8000;
-const WEB_RACE_TIMEOUT_MS = 2800;
+const WEB_RACE_TIMEOUT_MS = 3200;
 
 const searchCache = new Map();
 const relatedRawCache = new Map();
 const suggestCache = new Map();
+let moodRotationCursor = 0;
 
 const HANGUL_RE = /[가-힣]/;
 const KANA_RE = /[ぁ-んァ-ヶー]/;
@@ -33,6 +34,39 @@ const AGGREGATOR_CHANNEL_RE = /(nn\s*music|jaeguchi|shadowbyyoongi|lemoring|zaty
 // 음악 라디오에서 제외할 비음악/모음집/티저 패턴
 const NON_TRACK_TITLE_RE = /\b(teaser|trailer|reaction|interview|behind\s*the\s*scenes|making\s*film|shorts|playlist|compilation|megamix|medley|1\s*hour|2\s*hours)\b|(티저|예고|리액션|인터뷰|비하인드|메이킹|플레이리스트|플리|모음|메들리|노동요|1시간|2시간)/i;
 const LIVE_OR_VARIANT_RE = /\b(live|performance|remix|sped\s*up|slowed|reverb|cover|karaoke|instrumental|inst\.?|mr\b|acoustic|fancam)\b|(라이브|직캠|커버|리믹스|반주|노래방)/i;
+
+// 언어·분위기별 순환 발견 쿼리 (별 버튼 새로고침 시마다 새로운 유사 분위기 곡 확보)
+const KO_BALLAD_INDIE_QUERIES = [
+  '한국 인디 감성 노래 lyrics',
+  '잔잔한 한국 발라드 가사',
+  '새벽 감성 한국 노래 가사',
+  '국내 인디 밴드 노래 가사',
+  '한국 감성 R&B 노래 가사',
+  '서정적인 한국 노래 가사',
+];
+
+const KO_POP_QUERIES = [
+  '케이팝 인기곡 color coded lyrics',
+  '최신 한국 노래 가사 lyrics',
+  'kpop lyrics 가사',
+  '트렌디 한국 팝 노래 가사',
+];
+
+const JA_MOOD_QUERIES = [
+  'jpop lyrics 가사',
+  '일본 감성 노래 가사',
+  'j-rock lyrics',
+  'japanese indie song lyrics',
+];
+
+const EN_MOOD_QUERIES = [
+  'indie pop lyrics',
+  'chill pop songs lyrics',
+  'pop music official lyrics',
+  'r&b soul lyrics',
+];
+
+const KO_BALLAD_HINT_RE = /(어른|밤|새벽|이별|사랑|꿈|기억|하루|겨울|가을|비|혼자|마음|위로|눈물|그리|발라드|인디|어쿠스틱)/;
 
 function formatSeconds(sec) {
   if (!sec || sec <= 0) return '0:00';
@@ -50,7 +84,6 @@ function parseDurationToSeconds(text) {
   return 0;
 }
 
-// 언어 클러스터 판별 ('ko' | 'ja' | 'en' | 'other')
 function detectTrackLang(track) {
   const combined = `${track?.title || ''} ${track?.artist || ''}`;
   if (HANGUL_RE.test(combined)) return 'ko';
@@ -59,7 +92,6 @@ function detectTrackLang(track) {
   return 'other';
 }
 
-// 제목과 채널명에서 실제 아티스트 키 추출 (제3자 업로더 채널 우회 방지)
 export function extractCanonicalArtist(title = '', channelName = '') {
   const cleanedTitle = (title || '')
     .replace(/\[[^\]]*\]/g, ' ')
@@ -69,12 +101,10 @@ export function extractCanonicalArtist(title = '', channelName = '') {
 
   let extracted = '';
 
-  // 패턴 1: "Rema - Calm Down", "IU _ Blueming"
   const dashMatch = cleanedTitle.match(/^(.+?)\s+(?:-|–|—|_)\s+.+$/);
   if (dashMatch && dashMatch[1]) {
     extracted = dashMatch[1];
   } else {
-    // 패턴 2: "ILLIT (아일릿) '체포하겠어'", "aespa 'Drama'"
     const quoteMatch =
       cleanedTitle.match(/^([^'‘"“]{2,40}?)\s*['‘][^'’]{2,}['’]/) ||
       cleanedTitle.match(/^([^'‘"“]{2,40}?)\s*["“][^"”]{2,}["”]/);
@@ -91,13 +121,15 @@ export function extractCanonicalArtist(title = '', channelName = '') {
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase();
-    // 너무 긴 문장이 아니라 실제 아티스트명 길이(1~26자)일 때 채택
-    if (cleanExtracted.length >= 2 && cleanExtracted.length <= 26 && !AGGREGATOR_CHANNEL_RE.test(cleanExtracted)) {
+    if (
+      cleanExtracted.length >= 2 &&
+      cleanExtracted.length <= 26 &&
+      !AGGREGATOR_CHANNEL_RE.test(cleanExtracted)
+    ) {
       return cleanExtracted;
     }
   }
 
-  // 제목에서 추출 못 했을 때는 채널명 검사 (중계/가사 채널이면 아티스트 키 비움)
   const cleanChannel = (channelName || '')
     .replace(/\s*-\s*Topic$/i, '')
     .replace(/\s*Official$/i, '')
@@ -119,7 +151,6 @@ export function extractCanonicalArtist(title = '', channelName = '') {
     .trim();
 }
 
-// 검색/폴백에 쓸 수 있는 사람이 읽는 형태 아티스트명 추출
 function extractDisplayArtist(title = '', channelName = '') {
   const cleanedTitle = (title || '')
     .replace(/\[[^\]]*\]/g, ' ')
@@ -151,13 +182,16 @@ function extractDisplayArtist(title = '', channelName = '') {
     .replace(/\s*VEVO$/i, '')
     .trim();
 
-  if (cleanChannel && cleanChannel !== '알 수 없는 아티스트' && !AGGREGATOR_CHANNEL_RE.test(cleanChannel)) {
+  if (
+    cleanChannel &&
+    cleanChannel !== '알 수 없는 아티스트' &&
+    !AGGREGATOR_CHANNEL_RE.test(cleanChannel)
+  ) {
     return cleanChannel;
   }
   return '';
 }
 
-// 정규화된 핵심 곡 제목 추출 (MV / Live / Lyrics / Visualizer 등 동일 곡 판별용)
 export function extractCoreSongTitle(title) {
   if (!title) return '';
   let cleaned = title
@@ -165,16 +199,17 @@ export function extractCoreSongTitle(title) {
     .replace(/【[^】]*】/g, ' ')
     .replace(/\([^)]*\)/g, ' ');
 
-  // "|" 또는 " / " 뒤의 부가 태그(Lyrics / 가사 / Vevo 등) 분리
   const slashParts = cleaned.split(/\s*(?:\||｜|\/)\s*/).filter(Boolean);
   if (slashParts.length > 1) {
     cleaned =
       slashParts.find(
-        (p) => !/^(lyrics?|가사|자막|발음|해석|official|mv|m\/v|live|audio|vevo|color\s*coded)$/i.test(p.trim())
+        (p) =>
+          !/^(lyrics?|가사|자막|발음|해석|official|mv|m\/v|live|audio|vevo|color\s*coded)$/i.test(
+            p.trim()
+          )
       ) || slashParts[0];
   }
 
-  // 따옴표 안에 곡 제목이 명시된 경우 우선 추출 (예: ILLIT 'Tick-Tack')
   const quoteMatch =
     cleaned.match(/['‘]([^'’]{2,})['’]/) || cleaned.match(/["“]([^"”]{2,})["”]/);
   if (quoteMatch?.[1]) {
@@ -182,8 +217,10 @@ export function extractCoreSongTitle(title) {
   } else if (cleaned.includes(' - ')) {
     const parts = cleaned.split(/\s+-\s+/);
     const right = parts.slice(1).join(' ').trim();
-    // 오른쪽이 순수 태그("Live", "Official Video")가 아니면 곡명으로 채택
-    if (right && !/^(official|music\s*video|mv|m\/v|lyrics?|audio|live|performance|visualizer)$/i.test(right)) {
+    if (
+      right &&
+      !/^(official|music\s*video|mv|m\/v|lyrics?|audio|live|performance|visualizer)$/i.test(right)
+    ) {
       cleaned = right;
     } else {
       cleaned = parts[0];
@@ -193,7 +230,10 @@ export function extractCoreSongTitle(title) {
   cleaned = cleaned
     .toLowerCase()
     .replace(/\b(feat\.?|ft\.?|prod\.?)\b.*$/g, ' ')
-    .replace(/\b(official|music\s*video|video|mv|m\/v|lyrics?|lyric|visualizer|audio|live|performance|session|acoustic|ver\.?|version|hd|4k|color\s*coded|full\s*song|remix|sped\s*up|slowed)\b/g, ' ')
+    .replace(
+      /\b(official|music\s*video|video|mv|m\/v|lyrics?|lyric|visualizer|audio|live|performance|session|acoustic|ver\.?|version|hd|4k|color\s*coded|full\s*song|remix|sped\s*up|slowed)\b/g,
+      ' '
+    )
     .replace(/(가사|발음|해석|자막|뮤비|뮤직비디오|라이브|직캠|공식)/g, ' ');
 
   return cleaned.replace(/[^a-z0-9가-힣ぁ-んァ-ヶー]/g, '').trim();
@@ -220,7 +260,6 @@ function diceSimilarity(a, b) {
   return (2 * overlap) / (a.length - 1 + (b.length - 1));
 }
 
-// 두 핵심 제목이 같은 곡(MV vs Live vs Lyrics 등)인지 판별
 export function isSameCoreTitle(coreA, coreB) {
   if (!coreA || !coreB) return false;
   if (coreA === coreB) return true;
@@ -230,16 +269,13 @@ export function isSameCoreTitle(coreA, coreB) {
   const ratio = shorter.length / longer.length;
 
   const hasHangul = HANGUL_RE.test(shorter);
-  if (hasHangul && shorter.length >= 3 && longer.includes(shorter) && ratio >= 0.5) {
+  if (hasHangul && shorter.length >= 4 && longer.includes(shorter) && ratio >= 0.65) {
     return true;
   }
-  if (!hasHangul && shorter.length >= 5 && longer.includes(shorter)) {
+  if (!hasHangul && shorter.length >= 5 && longer.includes(shorter) && ratio >= 0.6) {
     return true;
   }
-  if (!hasHangul && shorter.length >= 4 && longer.includes(shorter) && ratio >= 0.65) {
-    return true;
-  }
-  if (shorter.length >= 5 && diceSimilarity(coreA, coreB) >= 0.82) {
+  if (shorter.length >= 5 && diceSimilarity(coreA, coreB) >= 0.84) {
     return true;
   }
   return false;
@@ -383,6 +419,23 @@ export async function searchTracks(query) {
   }
 
   if (Platform.OS === 'web') {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      const apiRes = await fetch(
+        `/api/youtube?action=search&q=${encodeURIComponent(trimmed)}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (Array.isArray(data?.tracks) && data.tracks.length > 0) {
+          searchCache.set(cacheKey, data.tracks);
+          return data.tracks;
+        }
+      }
+    } catch {}
+
     const webTracks = await searchWebParallel(trimmed);
     if (webTracks && webTracks.length > 0) {
       searchCache.set(cacheKey, webTracks);
@@ -476,22 +529,39 @@ async function fetchRawRelatedForVideo(videoID) {
 
   if (Platform.OS === 'web') {
     const vid = encodeURIComponent(videoID);
-    const tasks = [
-      ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
-        const res = await fetch(`${baseUrl}/streams/${vid}`, { signal });
-        if (!res.ok) return null;
-        const data = await res.json();
-        return normalizePipedItems(data?.relatedStreams);
-      }),
-      ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
-        const res = await fetch(`${baseUrl}/api/v1/videos/${vid}`, { signal });
-        if (!res.ok) return null;
-        const data = await res.json();
-        return normalizeInvidiousItems(data?.recommendedVideos);
-      }),
-    ];
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      const apiRes = await fetch(`/api/youtube?action=related&videoId=${vid}`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (Array.isArray(data?.tracks) && data.tracks.length > 0) {
+          rawCandidates = data.tracks;
+        }
+      }
+    } catch {}
 
-    rawCandidates = await raceFirstSuccess(tasks, 3200);
+    if (!rawCandidates) {
+      const tasks = [
+        ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
+          const res = await fetch(`${baseUrl}/streams/${vid}`, { signal });
+          if (!res.ok) return null;
+          const data = await res.json();
+          return normalizePipedItems(data?.relatedStreams);
+        }),
+        ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
+          const res = await fetch(`${baseUrl}/api/v1/videos/${vid}`, { signal });
+          if (!res.ok) return null;
+          const data = await res.json();
+          return normalizeInvidiousItems(data?.recommendedVideos);
+        }),
+      ];
+
+      rawCandidates = await raceFirstSuccess(tasks, 3600);
+    }
   } else {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6500);
@@ -533,7 +603,10 @@ async function fetchRawRelatedForVideo(videoID) {
               mixTracks.push({
                 videoID: vid,
                 title: r.title?.simpleText || r.title?.runs?.[0]?.text || '제목 없음',
-                artist: r.shortBylineText?.runs?.[0]?.text || r.longBylineText?.runs?.[0]?.text || '알 수 없는 아티스트',
+                artist:
+                  r.shortBylineText?.runs?.[0]?.text ||
+                  r.longBylineText?.runs?.[0]?.text ||
+                  '알 수 없는 아티스트',
                 thumbnailURL: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
                 durationText,
               });
@@ -549,7 +622,10 @@ async function fetchRawRelatedForVideo(videoID) {
               compactTracks.push({
                 videoID: vid,
                 title: r.title?.simpleText || r.title?.runs?.[0]?.text || '제목 없음',
-                artist: r.shortBylineText?.runs?.[0]?.text || r.longBylineText?.runs?.[0]?.text || '알 수 없는 아티스트',
+                artist:
+                  r.shortBylineText?.runs?.[0]?.text ||
+                  r.longBylineText?.runs?.[0]?.text ||
+                  '알 수 없는 아티스트',
                 thumbnailURL: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
                 durationText,
               });
@@ -584,16 +660,13 @@ async function fetchRawRelatedForVideo(videoID) {
   return [];
 }
 
-// 같은 아티스트가 연달아 나오지 않도록 라운드 로빈 분산 배치
 function interleaveByArtist(entries) {
   const remaining = [...entries];
   const result = [];
   let lastArtist = '';
 
   while (remaining.length > 0) {
-    let pickIdx = remaining.findIndex(
-      (e) => !e.artistKey || e.artistKey !== lastArtist
-    );
+    let pickIdx = remaining.findIndex((e) => !e.artistKey || e.artistKey !== lastArtist);
     if (pickIdx < 0) pickIdx = 0;
     const [picked] = remaining.splice(pickIdx, 1);
     result.push(picked.track);
@@ -602,7 +675,6 @@ function interleaveByArtist(entries) {
   return result;
 }
 
-// 스포티파이/유튜브뮤직 스타일 후처리: 중복 곡 제거 + 언어 클러스터 유지 + 아티스트당 최대 2곡 제한 + 분산 배치
 function curateDiverseCandidates(
   rawCandidates,
   anchorTrack,
@@ -622,16 +694,16 @@ function curateDiverseCandidates(
     ...Array.from(excludeTitles).filter((t) => typeof t === 'string' && t.length >= 2),
   ];
 
-  // 1. 1차 정제 및 점수 산정
   const scored = [];
   for (let idx = 0; idx < rawCandidates.length; idx += 1) {
     const item = rawCandidates[idx];
-    if (!item?.videoID || seenIds.has(item.videoID)) continue;
+    if (!item?.videoID || item.videoID.startsWith('offline_') || seenIds.has(item.videoID)) {
+      continue;
+    }
     seenIds.add(item.videoID);
 
     const durSec = item.durationSec || parseDurationToSeconds(item.durationText);
-    // 55초 미만 쇼츠/티저 및 12분 초과 모음집/팟캐스트 제외
-    if ((durSec > 0 && durSec < 55) || durSec > 720) continue;
+    if ((durSec > 0 && durSec < 55) || durSec > 660) continue;
     if (NON_TRACK_TITLE_RE.test(item.title || '')) continue;
 
     const coreTitle = extractCoreSongTitle(item.title);
@@ -641,12 +713,11 @@ function curateDiverseCandidates(
     const artistKey = extractCanonicalArtist(item.title, item.artist);
     const isVariant = LIVE_OR_VARIANT_RE.test(item.title || '');
 
-    let score = 100 - Math.min(idx, 60) * 0.4;
+    let score = 100 - Math.min(idx, 60) * 0.35;
 
-    // 언어 클러스터 정합성 (한국 곡 재생 중 해외 아웃라이어 오염 방지)
     if (anchorLang === 'ko') {
       if (itemLang === 'ko') score += 55;
-      else if (itemLang === 'en') score -= 30;
+      else if (itemLang === 'en') score -= 32;
       else if (itemLang === 'ja') score -= 20;
     } else if (anchorLang === 'ja') {
       if (itemLang === 'ja') score += 50;
@@ -655,23 +726,16 @@ function curateDiverseCandidates(
       if (itemLang === 'en') score += 25;
     }
 
-    // 앵커가 일반 음원일 때 라이브/리믹스/커버는 후순위
     if (!anchorIsVariant && isVariant) score -= 22;
+    if (anchorArtistKey && artistKey && artistKey === anchorArtistKey) score -= 10;
 
-    // 앵커와 완전 동일 아티스트는 다양성을 위해 소폭 후순위
-    if (anchorArtistKey && artistKey && artistKey === anchorArtistKey) {
-      score -= 10;
-    }
-
-    // 새로고침 시 동점대 곡들의 순서 다양화
-    score += Math.random() * (preferFresh ? 26 : 10);
+    score += Math.random() * (preferFresh ? 30 : 12);
 
     scored.push({ track: item, coreTitle, artistKey, score });
   }
 
   scored.sort((a, b) => b.score - a.score);
 
-  // 2. 교차 제목 중복 제거 + 아티스트당 최대 N곡 제한 적용
   const accepted = [];
   const overflowByArtist = [];
   const acceptedCoreTitles = [...excludedCoreList];
@@ -693,7 +757,6 @@ function curateDiverseCandidates(
     if (accepted.length >= limit) break;
   }
 
-  // 3. 엄격한 상한(2곡)으로 목표 수량에 미달할 때만 최대 3곡까지 제한적 보충 (단일 가수 도배 방지)
   if (accepted.length < limit && overflowByArtist.length > 0) {
     for (const entry of overflowByArtist) {
       if (accepted.length >= limit) break;
@@ -710,20 +773,20 @@ function curateDiverseCandidates(
   return interleaveByArtist(accepted);
 }
 
-// 1-hop 연관 목록에서 언어권이 맞고 아티스트가 서로 다른 2-hop 시드 최대 4곡 선별
-function pickDiverseHopSeeds(pool, anchorTrack, maxSeeds = 4, preferFresh = false) {
+function pickDiverseHopSeeds(pool, anchorTrack, maxSeeds = 2, preferFresh = false) {
   const anchorLang = detectTrackLang(anchorTrack);
   const valid = pool.filter((t) => {
-    if (!t?.videoID || t.videoID === anchorTrack.videoID) return false;
+    if (!t?.videoID || t.videoID === anchorTrack.videoID || t.videoID.startsWith('offline_')) {
+      return false;
+    }
     const dur = t.durationSec || parseDurationToSeconds(t.durationText);
-    if ((dur > 0 && dur < 55) || dur > 720) return false;
+    if ((dur > 0 && dur < 55) || dur > 660) return false;
     if (NON_TRACK_TITLE_RE.test(t.title || '')) return false;
     return true;
   });
 
   const sameLang = valid.filter((t) => detectTrackLang(t) === anchorLang);
   const otherLang = valid.filter((t) => detectTrackLang(t) !== anchorLang);
-
   const shuffle = (arr) => [...arr].sort(() => Math.random() - 0.5);
   const ordered = preferFresh
     ? [...shuffle(sameLang), ...shuffle(otherLang)]
@@ -743,16 +806,36 @@ function pickDiverseHopSeeds(pool, anchorTrack, maxSeeds = 4, preferFresh = fals
     if (aKey) usedArtists.add(aKey);
     seeds.push(cand);
   }
-
   return seeds;
 }
 
-// 앵커 고정 다중 홉 + 아티스트 다양성 보장 추천곡 조회
+function pickRotatingMoodQueries(anchorTrack, anchorLang, count = 2) {
+  let pool;
+  if (anchorLang === 'ko') {
+    pool = KO_BALLAD_HINT_RE.test(anchorTrack?.title || '')
+      ? KO_BALLAD_INDIE_QUERIES
+      : [...KO_POP_QUERIES, ...KO_BALLAD_INDIE_QUERIES];
+  } else if (anchorLang === 'ja') {
+    pool = JA_MOOD_QUERIES;
+  } else {
+    pool = EN_MOOD_QUERIES;
+  }
+
+  const picked = [];
+  for (let i = 0; i < count; i += 1) {
+    const q = pool[(moodRotationCursor + i) % pool.length];
+    if (q && !picked.includes(q)) picked.push(q);
+  }
+  moodRotationCursor = (moodRotationCursor + 1) % pool.length;
+  return picked;
+}
+
+// 앵커 고정 + 저부하 2-hop + 분위기 순환 폴백 + 완화 보장 (0곡 방지)
 export async function getRelatedTracks(
   anchorTrack,
   limit = 25,
   excludeIds = new Set(),
-  { preferFresh = false, excludeTitles = new Set() } = {}
+  { preferFresh = false, excludeTitles = new Set(), hardExcludeIds = new Set() } = {}
 ) {
   if (!anchorTrack?.videoID || anchorTrack.videoID.startsWith('offline_')) return [];
 
@@ -760,13 +843,11 @@ export async function getRelatedTracks(
   const firstRaw = await fetchRawRelatedForVideo(anchorTrack.videoID);
   const combinedRaw = [];
 
-  // 1단계: 앵커의 1-hop 이웃에서 서로 다른 아티스트 최대 4곡을 뽑아 2-hop 병렬 확장
-  const hopSeeds = pickDiverseHopSeeds(firstRaw, anchorTrack, 4, preferFresh);
+  // 1단계: 공개 서버 과부하를 막기 위해 2-hop 시드는 최대 2곡만 병렬 확장
+  const hopSeeds = pickDiverseHopSeeds(firstRaw, anchorTrack, 2, preferFresh);
   let hopRaw = [];
   if (hopSeeds.length > 0) {
-    const hopLists = await Promise.all(
-      hopSeeds.map((t) => fetchRawRelatedForVideo(t.videoID))
-    );
+    const hopLists = await Promise.all(hopSeeds.map((t) => fetchRawRelatedForVideo(t.videoID)));
     hopRaw = hopLists.flat();
   }
 
@@ -785,82 +866,69 @@ export async function getRelatedTracks(
     { preferFresh, maxPerArtist: 2 }
   );
 
-  // 2단계: 여전히 부족할 경우 2-hop 결과에서 또 다른 아티스트 3명을 골라 3-hop 확장
-  if (curated.length < limit && hopRaw.length > 0) {
-    const hop2UsedIds = new Set([anchorTrack.videoID, ...hopSeeds.map((s) => s.videoID)]);
-    const thirdSeeds = pickDiverseHopSeeds(
-      hopRaw.filter((t) => !hop2UsedIds.has(t.videoID)),
-      anchorTrack,
-      3,
-      true
-    );
-    if (thirdSeeds.length > 0) {
-      const thirdLists = await Promise.all(
-        thirdSeeds.map((t) => fetchRawRelatedForVideo(t.videoID))
-      );
-      combinedRaw.push(...thirdLists.flat());
-      curated = curateDiverseCandidates(
-        combinedRaw,
-        anchorTrack,
-        limit,
-        excludeIds,
-        excludeTitles,
-        { preferFresh: true, maxPerArtist: 2 }
-      );
-    }
-  }
-
-  // 3단계: 최후 폴백 — 단일 아티스트 도배 금지! 발견된 서로 다른 아티스트 3명 병렬 검색 (각 최대 2곡)
+  // 2단계: 목표 수량(20곡)에 미달하면 [유사 아티스트 + 언어/분위기 순환 쿼리]를 함께 검색해 고갈 원천 차단
   if (curated.length < limit) {
-    const artistPool = [];
-    const seenArtistNorm = new Set();
+    const querySet = [];
+    const pushQ = (q) => {
+      if (q && !querySet.includes(q)) querySet.push(q);
+    };
 
-    const registerArtistFrom = (track) => {
+    // 1-hop/2-hop에서 발견된 앵커와 다른 유사 아티스트 1명 + 앵커 아티스트 1명
+    const discoveredArtists = [];
+    const seenArtistNorm = new Set();
+    const registerArtist = (track) => {
       if (!track) return;
       if (anchorLang === 'ko' && detectTrackLang(track) !== 'ko') return;
       const disp = extractDisplayArtist(track.title, track.artist);
       const norm = disp.toLowerCase();
       if (disp && !seenArtistNorm.has(norm)) {
         seenArtistNorm.add(norm);
-        artistPool.push(disp);
+        discoveredArtists.push(disp);
       }
     };
 
-    registerArtistFrom(anchorTrack);
-    [...firstRaw, ...hopRaw].sort(() => Math.random() - 0.5).forEach(registerArtistFrom);
+    [...firstRaw, ...hopRaw].sort(() => Math.random() - 0.5).forEach(registerArtist);
+    registerArtist(anchorTrack);
 
-    const searchQueries = [];
-    artistPool.slice(0, 3).forEach((artistName) => {
-      searchQueries.push(anchorLang === 'ko' ? `${artistName} 노래 가사` : `${artistName} audio`);
-    });
-
-    // 아티스트명을 전혀 추출 못한 한국 가사 채널 곡이면 핵심 제목 기반 감성 단곡 검색
-    if (searchQueries.length === 0) {
-      const cleanTitle = (anchorTrack.title || '')
-        .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
-        .split(/\s*(?:\||｜|\/)\s*/)[0]
-        .trim();
-      if (anchorLang === 'ko') {
-        if (cleanTitle.length >= 2) searchQueries.push(`${cleanTitle} 비슷한 노래`);
-        searchQueries.push('한국 감성 발라드 인디 가사');
-      } else if (cleanTitle.length >= 2) {
-        searchQueries.push(`${cleanTitle} similar songs`);
-      }
+    if (discoveredArtists[0]) {
+      pushQ(
+        anchorLang === 'ko'
+          ? `${discoveredArtists[0]} lyrics`
+          : `${discoveredArtists[0]} audio`
+      );
     }
 
-    if (searchQueries.length > 0) {
-      const fallbackLists = await Promise.all(
-        searchQueries.slice(0, 3).map((q) => searchTracks(q).catch(() => []))
-      );
-      combinedRaw.push(...fallbackLists.flat());
-      curated = curateDiverseCandidates(
-        combinedRaw,
-        anchorTrack,
-        limit,
-        excludeIds,
-        excludeTitles,
-        { preferFresh: true, maxPerArtist: 2 }
-      );
+    // 아티스트 곡이 적거나 새로고침일 때도 항상 새 곡이 채워지도록 분위기 순환 쿼리 2개 추가
+    pickRotatingMoodQueries(anchorTrack, anchorLang, 2).forEach(pushQ);
+
+    const fallbackLists = await Promise.all(
+      querySet.slice(0, 3).map((q) => searchTracks(q).catch(() => []))
+    );
+    combinedRaw.push(...fallbackLists.flat());
+
+    curated = curateDiverseCandidates(
+      combinedRaw,
+      anchorTrack,
+      limit,
+      excludeIds,
+      excludeTitles,
+      { preferFresh: true, maxPerArtist: 2 }
+    );
+  }
+
+  // 3단계: 과거 스킵 이력 누적 때문에 여전히 부족할 경우, 방금 지운 대기열(hardExcludeIds)만 제외하고 재선별
+  if (curated.length < Math.min(limit, 12) && combinedRaw.length > 0) {
+    const relaxedIds = new Set([anchorTrack.videoID, ...hardExcludeIds]);
+    const relaxed = curateDiverseCandidates(
+      combinedRaw,
+      anchorTrack,
+      limit,
+      relaxedIds,
+      new Set([extractCoreSongTitle(anchorTrack.title)].filter(Boolean)),
+      { preferFresh: true, maxPerArtist: 2 }
+    );
+    if (relaxed.length > curated.length) {
+      curated = relaxed;
     }
   }
 
@@ -878,6 +946,17 @@ export async function getSearchSuggestions(query) {
 
   if (Platform.OS === 'web') {
     const encoded = encodeURIComponent(trimmed);
+    try {
+      const apiRes = await fetch(`/api/youtube?action=suggest&q=${encoded}`);
+      if (apiRes.ok) {
+        const data = await apiRes.json();
+        if (Array.isArray(data?.suggestions) && data.suggestions.length > 0) {
+          suggestCache.set(cacheKey, data.suggestions);
+          return data.suggestions;
+        }
+      }
+    } catch {}
+
     const tasks = PIPED_INSTANCES.map((baseUrl) => async (signal) => {
       const res = await fetch(`${baseUrl}/suggestions?query=${encoded}`, { signal });
       if (!res.ok) return null;

@@ -430,14 +430,148 @@ export default function App() {
     if (!current?.videoID) return;
 
     const prevAuto = [...autoQueueRef.current];
+    if (!forceReset && prevAuto.length >= TARGET_AUTO_COUNT) return;
 
-    if (forceReset) {
-      // 기존 추천 대기열의 ID와 핵심 제목을 모두 제외 등록 (다른 영상의 동일 곡 재등장 차단)
-      prevAuto.forEach((t) => markSeenRadioId(t?.videoID, t?.title));
-      relatedPoolRef.current = [];
-      autoQueueRef.current = [];
-      setAutoQueue([]);
+    isRefillingRef.current = true;
+    setIsLoadingRelated(true);
+    if (forceReset && !silent) {
+      showToast('새로운 추천곡을 찾는 중...');
     }
+
+    try {
+      // forceReset 시에도 기존 대기열을 먼저 지우지 않고, 새 추천곡이 확보된 뒤 한 번에 교체(Atomic Swap)
+      const baseAuto = forceReset ? [] : [...autoQueueRef.current];
+      const needed = TARGET_AUTO_COUNT - baseAuto.length;
+      if (needed <= 0) return;
+
+      const prevAutoIds = prevAuto.map((t) => t?.videoID).filter(Boolean);
+      const prevAutoTitles = prevAuto
+        .map((t) => extractCoreSongTitle(t?.title))
+        .filter(Boolean);
+
+      const hardExcludeIds = new Set([
+        current.videoID,
+        ...manualQueueRef.current.map((t) => t.videoID),
+        ...(forceReset ? prevAutoIds : baseAuto.map((t) => t.videoID)),
+      ]);
+
+      const excludeIds = new Set([...seenRadioIdsRef.current, ...hardExcludeIds]);
+
+      const excludeTitles = new Set([
+        ...seenRadioTitlesRef.current,
+        extractCoreSongTitle(current.title),
+        ...manualQueueRef.current.map((t) => extractCoreSongTitle(t.title)),
+        ...(forceReset ? prevAutoTitles : baseAuto.map((t) => extractCoreSongTitle(t.title))),
+      ]);
+      excludeTitles.delete('');
+
+      const hasDupTitle = (title) => {
+        const core = extractCoreSongTitle(title);
+        if (!core) return false;
+        for (const ex of excludeTitles) {
+          if (isSameCoreTitle(core, ex)) return true;
+        }
+        return false;
+      };
+
+      const additions = [];
+
+      if (forceReset) {
+        relatedPoolRef.current = [];
+      } else if (relatedPoolRef.current.length > 0) {
+        const restPool = [];
+        for (const cand of relatedPoolRef.current) {
+          const dup = excludeIds.has(cand.videoID) || hasDupTitle(cand.title);
+          if (!dup && additions.length < needed) {
+            additions.push(cand);
+            excludeIds.add(cand.videoID);
+            const core = extractCoreSongTitle(cand.title);
+            if (core) excludeTitles.add(core);
+          } else if (!dup) {
+            restPool.push(cand);
+          }
+        }
+        relatedPoolRef.current = restPool;
+      }
+
+      if (additions.length < needed) {
+        const fetched = await getRelatedTracks(current, 28, excludeIds, {
+          preferFresh: forceReset,
+          excludeTitles,
+          hardExcludeIds,
+        });
+
+        // 조회하는 사이 사용자가 다른 곡으로 이동했다면 반영 중단
+        if (currentTrackRef.current?.videoID !== current.videoID) return;
+
+        const overflow = [];
+        const addedIds = new Set(additions.map((t) => t.videoID));
+        const addedCores = additions.map((t) => extractCoreSongTitle(t.title)).filter(Boolean);
+
+        for (const t of fetched) {
+          if (!t?.videoID || addedIds.has(t.videoID)) continue;
+          const c = extractCoreSongTitle(t.title);
+          if (c && addedCores.some((ex) => isSameCoreTitle(c, ex))) continue;
+
+          addedIds.add(t.videoID);
+          if (c) addedCores.push(c);
+
+          if (additions.length < needed) {
+            additions.push(t);
+          } else {
+            overflow.push(t);
+          }
+        }
+
+        if (overflow.length > 0) {
+          relatedPoolRef.current = [...relatedPoolRef.current, ...overflow].slice(0, 35);
+        }
+      }
+
+      if (additions.length > 0) {
+        if (forceReset) {
+          prevAuto.forEach((t) => markSeenRadioId(t?.videoID, t?.title));
+        }
+
+        const latestBase = forceReset ? [] : [...autoQueueRef.current];
+        const latestIds = new Set(latestBase.map((t) => t.videoID));
+        const latestCores = latestBase
+          .map((t) => extractCoreSongTitle(t.title))
+          .filter(Boolean);
+
+        const dedupedAdditions = additions.filter((t) => {
+          if (latestIds.has(t.videoID)) return false;
+          const c = extractCoreSongTitle(t.title);
+          if (c && latestCores.some((ex) => isSameCoreTitle(c, ex))) return false;
+          latestIds.add(t.videoID);
+          if (c) latestCores.push(c);
+          return true;
+        });
+
+        const nextAuto = [...latestBase, ...dedupedAdditions].slice(0, TARGET_AUTO_COUNT);
+        autoQueueRef.current = nextAuto;
+        setAutoQueue(nextAuto);
+        saveLastPlaybackState(
+          currentTrackRef.current,
+          manualQueueRef.current,
+          nextAuto,
+          autoplayRef.current
+        );
+
+        if (!silent) {
+          showToast(`새로운 추천곡 ${nextAuto.length}곡으로 변경됨`);
+        }
+      } else if (!silent) {
+        showToast('새로운 추천곡을 불러오지 못했습니다 (기존 목록 유지)');
+      }
+    } catch (err) {
+      console.warn('[RadioRefill]', err);
+      if (!silent) showToast('추천곡을 불러오지 못했습니다');
+    } finally {
+      isRefillingRef.current = false;
+      setIsLoadingRelated(false);
+    }
+  }, [showToast]);
 
     let currentAuto = forceReset ? [] : [...autoQueueRef.current];
     if (currentAuto.length >= TARGET_AUTO_COUNT) return;
@@ -569,7 +703,7 @@ export default function App() {
       isRefillingRef.current = false;
       setIsLoadingRelated(false);
     }
-  }, [showToast]);
+
 
   const onPlaybackStarted = () => {
     const activeId = currentTrackRef.current?.videoID;
