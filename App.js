@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import AuthGate from './src/components/LoginGate';
 import {
   StyleSheet,
   Text,
@@ -76,7 +77,7 @@ function formatSleepLabel(sleepMode, sleepRemainSec) {
   return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
 }
 
-export default function App() {
+function MainApp() {
   const [activeTab, setActiveTab] = useState('search'); // 'search' | 'library' | 'playlists'
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState([]);
@@ -2083,3 +2084,11 @@ const styles = StyleSheet.create({
   tabLabel: { fontSize: 11, color: '#6E6E73', marginTop: 3, fontWeight: '500' },
   tabLabelActive: { color: '#FFFFFF', fontWeight: '600' },
 });
+
+export default function App() {
+  return (
+    <AuthGate>
+      <MainApp />
+    </AuthGate>
+  );
+}
