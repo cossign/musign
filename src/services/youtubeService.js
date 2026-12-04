@@ -1,4 +1,4 @@
-import { authFetch } from './authService';
+import { fetch } from './authService';
 import { Platform } from 'react-native';
 
 const SEARCH_ENDPOINT = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
@@ -383,13 +383,13 @@ async function searchWebParallel(query) {
 
   const tasks = [
     ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
-      const res = await authfetch(`${baseUrl}/search?q=${encoded}&filter=videos`, { signal });
+      const res = await fetch(`${baseUrl}/search?q=${encoded}&filter=videos`, { signal });
       if (!res.ok) return null;
       const data = await res.json();
       return normalizePipedItems(data?.items);
     }),
     ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
-      const res = await authfetch(`${baseUrl}/api/v1/search?q=${encoded}&type=video`, { signal });
+      const res = await fetch(`${baseUrl}/api/v1/search?q=${encoded}&type=video`, { signal });
       if (!res.ok) return null;
       const data = await res.json();
       return normalizeInvidiousItems(data);
@@ -423,7 +423,7 @@ export async function searchTracks(query) {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4500);
-      const apiRes = await authfetch(
+      const apiRes = await fetch(
         `/api/youtube?action=search&q=${encodeURIComponent(trimmed)}`,
         { signal: controller.signal }
       );
@@ -449,7 +449,7 @@ export async function searchTracks(query) {
   const timeoutId = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
 
   try {
-    const response = await authfetch(SEARCH_ENDPOINT, {
+    const response = await fetch(SEARCH_ENDPOINT, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -533,7 +533,7 @@ async function fetchRawRelatedForVideo(videoID) {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4500);
-      const apiRes = await authfetch(`/api/youtube?action=related&videoId=${vid}`, {
+      const apiRes = await fetch(`/api/youtube?action=related&videoId=${vid}`, {
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -548,13 +548,13 @@ async function fetchRawRelatedForVideo(videoID) {
     if (!rawCandidates) {
       const tasks = [
         ...PIPED_INSTANCES.map((baseUrl) => async (signal) => {
-          const res = await authfetch(`${baseUrl}/streams/${vid}`, { signal });
+          const res = await fetch(`${baseUrl}/streams/${vid}`, { signal });
           if (!res.ok) return null;
           const data = await res.json();
           return normalizePipedItems(data?.relatedStreams);
         }),
         ...INVIDIOUS_INSTANCES.map((baseUrl) => async (signal) => {
-          const res = await authfetch(`${baseUrl}/api/v1/videos/${vid}`, { signal });
+          const res = await fetch(`${baseUrl}/api/v1/videos/${vid}`, { signal });
           if (!res.ok) return null;
           const data = await res.json();
           return normalizeInvidiousItems(data?.recommendedVideos);
@@ -567,7 +567,7 @@ async function fetchRawRelatedForVideo(videoID) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6500);
     try {
-      const response = await authfetch(NEXT_ENDPOINT, {
+      const response = await fetch(NEXT_ENDPOINT, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -948,7 +948,7 @@ export async function getSearchSuggestions(query) {
   if (Platform.OS === 'web') {
     const encoded = encodeURIComponent(trimmed);
     try {
-      const apiRes = await authfetch(`/api/youtube?action=suggest&q=${encoded}`);
+      const apiRes = await fetch(`/api/youtube?action=suggest&q=${encoded}`);
       if (apiRes.ok) {
         const data = await apiRes.json();
         if (Array.isArray(data?.suggestions) && data.suggestions.length > 0) {
@@ -959,7 +959,7 @@ export async function getSearchSuggestions(query) {
     } catch {}
 
     const tasks = PIPED_INSTANCES.map((baseUrl) => async (signal) => {
-      const res = await authfetch(`${baseUrl}/suggestions?query=${encoded}`, { signal });
+      const res = await fetch(`${baseUrl}/suggestions?query=${encoded}`, { signal });
       if (!res.ok) return null;
       const list = await res.json();
       return Array.isArray(list) ? list.slice(0, 6) : null;
@@ -977,7 +977,7 @@ export async function getSearchSuggestions(query) {
   const timeoutId = setTimeout(() => controller.abort(), 2500);
 
   try {
-    const res = await authfetch(`${SUGGEST_ENDPOINT}${encodeURIComponent(trimmed)}`, {
+    const res = await fetch(`${SUGGEST_ENDPOINT}${encodeURIComponent(trimmed)}`, {
       signal: controller.signal,
     });
     if (!res.ok) return [];
