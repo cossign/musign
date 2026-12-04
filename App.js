@@ -15,6 +15,7 @@ import {
   Platform,
   AppState,
   Keyboard,
+  PanResponder,
 } from 'react-native';
 import { createAudioPlayer, setAudioModeAsync } from 'expo-audio';
 import { Ionicons } from '@expo/vector-icons';
@@ -1203,6 +1204,30 @@ function MainApp() {
   const sleepTimerLabel = formatSleepLabel(sleepMode, sleepRemainSec);
   const progressRatio = Math.min(Math.max(positionSec / Math.max(durationSec, 1), 0), 1);
   const activePlaylist = playlists.find((p) => p.id === selectedPlaylistId) || null;
+  const backSwipeStateRef = useRef({ canGoBack: false, onBack: null });
+  backSwipeStateRef.current = {
+    canGoBack: activeTab === "playlists" && Boolean(selectedPlaylistId),
+    onBack: () => setSelectedPlaylistId(null),
+  };
+  const backSwipeResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, gs) =>
+        backSwipeStateRef.current.canGoBack &&
+        gs.x0 <= 90 &&
+        gs.dx > 22 &&
+        gs.dx > Math.abs(gs.dy) * 1.8,
+      onPanResponderRelease: (_, gs) => {
+        if (
+          backSwipeStateRef.current.canGoBack &&
+          gs.dx >= 120 &&
+          gs.dx > Math.abs(gs.dy) * 1.5
+        ) {
+          backSwipeStateRef.current.onBack?.();
+        }
+      },
+    })
+  ).current;
   const currentVideoID = currentTrack?.videoID || null;
 
   const renderTrackList = (data, playlistContextId = null, isSearchList = false) => (
@@ -1281,7 +1306,15 @@ function MainApp() {
           </View>
         )}
 
-        <View style={styles.mainLayer}>
+        <View
+          style={[
+            styles.mainLayer,
+            IS_WEB && activeTab === "playlists" && activePlaylist
+              ? { touchAction: "pan-y" }
+              : null,
+          ]}
+          {...backSwipeResponder.panHandlers}
+        >
           {/* 상단 헤더 */}
           <View style={styles.header}>
             {activeTab === 'playlists' && activePlaylist ? (

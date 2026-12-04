@@ -9,6 +9,8 @@ import {
   TextInput,
   ActivityIndicator,
   Animated,
+  Dimensions,
+  PanResponder,
   Platform,
   StyleSheet,
 } from 'react-native';
@@ -19,6 +21,37 @@ import { fetchLyrics, formatCandidateLyrics } from '../services/lyricsService';
 import { getLyricsOffset, saveLyricsOffset } from '../services/storageService';
 
 const IS_WEB = Platform.OS === 'web';
+const DRAG_CLOSE_MIN_Y = 150;
+const DRAG_BACK_MIN_X = 120;
+const EDGE_START_MAX_X = 90;
+
+function getWebSafeAreaInsets() {
+  if (!IS_WEB || typeof window === "undefined" || typeof document === "undefined") {
+    return { top: 0, bottom: 0, isMobileViewport: false };
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;" +
+    "padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);";
+  document.body.appendChild(probe);
+  const computed = window.getComputedStyle(probe);
+  const measuredTop = parseFloat(computed.paddingTop) || 0;
+  const measuredBottom = parseFloat(computed.paddingBottom) || 0;
+  document.body.removeChild(probe);
+
+  const ua = window.navigator?.userAgent || "";
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isStandalone =
+    window.navigator?.standalone === true ||
+    window.matchMedia?.("(display-mode: standalone)")?.matches === true;
+  const isMobileViewport = window.innerWidth <= 500;
+
+  return {
+    top: isIOS && isStandalone ? Math.max(measuredTop, 54) : measuredTop,
+    bottom: isIOS && isStandalone ? Math.max(measuredBottom, 20) : measuredBottom,
+    isMobileViewport,
+  };
+}
 
 const SLEEP_SHORTCUTS = [
   { label: '타이머 끄기', mode: 'off', minutes: 0, icon: 'close-circle-outline' },
@@ -118,6 +151,165 @@ export default function FullPlayerModal({
   const programmaticScrollUntilRef = useRef(0);
 
   const artScale = useRef(new Animated.Value(isPlaying ? 1 : 0.9)).current;
+  const [safeInsets, setSafeInsets] = useState(() => getWebSafeAreaInsets());
+  const dragY = useRef(new Animated.Value(0)).current;
+  const dragX = useRef(new Animated.Value(0)).current;
+  const gestureAxisRef = useRef(null);
+  const gestureCtxRef = useRef({ subView, onClose });
+  gestureCtxRef.current = { subView, onClose };
+
+  useEffect(() => {
+    if (!IS_WEB || typeof window === "undefined") return;
+    const syncInsets = () => setSafeInsets(getWebSafeAreaInsets());
+    syncInsets();
+    window.addEventListener("resize", syncInsets);
+    return () => window.removeEventListener("resize", syncInsets);
+  }, [visible]);
+
+  const resetDrag = () => {
+    Animated.parallel([
+      Animated.spring(dragY, { toValue: 0, friction: 8, tension: 80, useNativeDriver: !IS_WEB }),
+      Animated.spring(dragX, { toValue: 0, friction: 8, tension: 80, useNativeDriver: !IS_WEB }),
+    ]).start();
+  };
+
+  const finishCloseByDragY = () => {
+    Animated.timing(dragY, {
+      toValue: 360,
+      duration: 160,
+      useNativeDriver: !IS_WEB,
+    }).start(() => {
+      dragY.setValue(0);
+      dragX.setValue(0);
+      gestureCtxRef.current.onClose?.();
+    });
+  };
+
+  const finishCloseByDragX = () => {
+    Animated.timing(dragX, {
+      toValue: 260,
+      duration: 150,
+      useNativeDriver: !IS_WEB,
+    }).start(() => {
+      dragY.setValue(0);
+      dragX.setValue(0);
+      gestureCtxRef.current.onClose?.();
+    });
+  };
+
+  const topBarPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, gs) =>
+        gs.dy > 16 && gs.dy > Math.abs(gs.dx) * 1.5,
+      onPanResponderGrant: () => {
+        gestureAxisRef.current = "y";
+      },
+      onPanResponderMove: (_, gs) => {
+        dragY.setValue(Math.max(0, gs.dy));
+      },
+      onPanResponderRelease: (_, gs) => {
+        gestureAxisRef.current = null;
+        if (gs.dy >= DRAG_CLOSE_MIN_Y && gs.dy > Math.abs(gs.dx) * 1.35) {
+          finishCloseByDragY();
+        } else {
+          resetDrag();
+        }
+      },
+      onPanResponderTerminate: () => {
+        gestureAxisRef.current = null;
+        resetDrag();
+      },
+    })
+  ).current;
+
+  const cardPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, gs) => {
+        const curSub = gestureCtxRef.current.subView;
+        const winH = Dimensions.get("window").height || 800;
+
+        // 1) 플레이어 화면: 세로 아래로 확실히 당겼을 때
+        if (curSub === "player" && gs.dy > 20 && gs.dy > Math.abs(gs.dx) * 1.7) {
+          gestureAxisRef.current = "y";
+          return true;
+        }
+        // 2) 왼쪽 끝(90px 이내)에서 오른쪽으로 확실히 밀었을 때 (플레이어 화면은 시크바 위쪽 영역만)
+        const allowEdgeRight = curSub !== "player" || gs.y0 < winH * 0.56;
+        if (
+          allowEdgeRight &&
+          gs.x0 <= EDGE_START_MAX_X &&
+          gs.dx > 22 &&
+          gs.dx > Math.abs(gs.dy) * 1.8
+        ) {
+          gestureAxisRef.current = "x";
+          return true;
+        }
+        return false;
+      },
+      onPanResponderMove: (_, gs) => {
+        if (gestureAxisRef.current === "y") {
+          dragY.setValue(Math.max(0, gs.dy));
+        } else if (gestureAxisRef.current === "x") {
+          dragX.setValue(Math.max(0, gs.dx * 0.65));
+        }
+      },
+      onPanResponderRelease: (_, gs) => {
+        const axis = gestureAxisRef.current;
+        gestureAxisRef.current = null;
+        if (axis === "y") {
+          if (gs.dy >= DRAG_CLOSE_MIN_Y && gs.dy > Math.abs(gs.dx) * 1.4) {
+            finishCloseByDragY();
+          } else {
+            resetDrag();
+          }
+          return;
+        }
+        if (axis === "x") {
+          if (gs.dx >= DRAG_BACK_MIN_X && gs.dx > Math.abs(gs.dy) * 1.5) {
+            if (gestureCtxRef.current.subView !== "player") {
+              dragX.setValue(0);
+              dragY.setValue(0);
+              setSubView("player");
+            } else {
+              finishCloseByDragX();
+            }
+          } else {
+            resetDrag();
+          }
+          return;
+        }
+        resetDrag();
+      },
+      onPanResponderTerminate: () => {
+        gestureAxisRef.current = null;
+        resetDrag();
+      },
+    })
+  ).current;
+
+  const dragOpacity = dragY.interpolate({
+    inputRange: [0, 320],
+    outputRange: [1, 0.75],
+    extrapolate: "clamp",
+  });
+
+  const dynamicCardStyle = IS_WEB
+    ? {
+        paddingTop:
+          safeInsets.top > 0
+            ? safeInsets.top + 14
+            : safeInsets.isMobileViewport
+            ? 22
+            : 14,
+        paddingBottom: safeInsets.bottom > 0 ? safeInsets.bottom + 10 : 20,
+        ...(safeInsets.isMobileViewport
+          ? { maxWidth: "100%", maxHeight: "100%", borderRadius: 0, borderWidth: 0 }
+          : {}),
+        touchAction: subView === "player" ? "none" : "pan-y",
+      }
+    : null;
 
   const updateFollowMode = (nextMode) => {
     if (followModeRef.current !== nextMode) {
@@ -137,6 +329,9 @@ export default function FullPlayerModal({
 
   useEffect(() => {
     if (!visible) {
+      dragY.setValue(0);
+      dragX.setValue(0);
+      gestureAxisRef.current = null;
       setSubView('player');
       setShowLyricsPicker(false);
     }
@@ -311,7 +506,14 @@ export default function FullPlayerModal({
       onRequestClose={onClose}
     >
       <View style={styles.modalBackdrop}>
-        <View style={styles.card}>
+        <Animated.View
+          style={[
+            styles.card,
+            dynamicCardStyle,
+            { transform: [{ translateY: dragY }, { translateX: dragX }], opacity: dragOpacity },
+          ]}
+          {...cardPanResponder.panHandlers}
+        >
           {currentTrack?.thumbnailURL && (
             <Image
               source={{ uri: currentTrack.thumbnailURL }}
@@ -322,8 +524,11 @@ export default function FullPlayerModal({
           <View style={styles.ambientScrim} />
 
           {/* 상단 바 */}
-          <View style={styles.topBar}>
-            <TouchableOpacity style={styles.topBtn} onPress={onClose}>
+          <View
+            style={[styles.topBar, IS_WEB ? { touchAction: "none" } : null]}
+            {...topBarPanResponder.panHandlers}
+          >
+            <TouchableOpacity style={styles.topBtn} onPress={onClose} hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}>
               <Ionicons name="chevron-down" size={26} color="rgba(255,255,255,0.85)" />
             </TouchableOpacity>
 
@@ -337,7 +542,7 @@ export default function FullPlayerModal({
               )}
             </View>
 
-            <TouchableOpacity style={styles.topBtn} onPress={onReloadEngine}>
+            <TouchableOpacity style={styles.topBtn} onPress={onReloadEngine} hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}>
               <Ionicons name="refresh" size={20} color="rgba(255,255,255,0.65)" />
             </TouchableOpacity>
           </View>
@@ -955,7 +1160,7 @@ export default function FullPlayerModal({
               </View>
             </View>
           )}
-        </View>
+        </Animated.View>
       </View>
     </Modal>
   );
@@ -995,11 +1200,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    height: 40,
+    height: 48,
+    marginBottom: 4,
   },
   topBtn: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1008,10 +1214,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   grabber: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: 'rgba(255, 255, 255, 0.25)',
+    width: 42,
+    height: 5,
+    borderRadius: 3,
+    backgroundColor: 'rgba(255, 255, 255, 0.32)',
   },
   topStatusWarn: { color: '#FF9F0A', fontSize: 12, fontWeight: '700' },
   topStatusAccent: { color: '#FF2D55', fontSize: 12, fontWeight: '700' },
