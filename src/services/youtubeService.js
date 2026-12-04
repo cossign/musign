@@ -423,7 +423,7 @@ export async function searchTracks(query) {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4500);
-      const apiRes = await fetch(
+      const apiRes = await authFetch(
         `/api/youtube?action=search&q=${encodeURIComponent(trimmed)}`,
         { signal: controller.signal }
       );
@@ -533,7 +533,7 @@ async function fetchRawRelatedForVideo(videoID) {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4500);
-      const apiRes = await fetch(`/api/youtube?action=related&videoId=${vid}`, {
+      const apiRes = await authFetch(`/api/youtube?action=related&videoId=${vid}`, {
         signal: controller.signal,
       });
       clearTimeout(timer);
@@ -948,7 +948,7 @@ export async function getSearchSuggestions(query) {
   if (Platform.OS === 'web') {
     const encoded = encodeURIComponent(trimmed);
     try {
-      const apiRes = await fetch(`/api/youtube?action=suggest&q=${encoded}`);
+      const apiRes = await authFetch(`/api/youtube?action=suggest&q=${encoded}`);
       if (apiRes.ok) {
         const data = await apiRes.json();
         if (Array.isArray(data?.suggestions) && data.suggestions.length > 0) {
