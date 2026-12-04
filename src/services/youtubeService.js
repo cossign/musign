@@ -1,4 +1,4 @@
-import { fetch } from './authService';
+import { authFetch } from "./authService";
 import { Platform } from 'react-native';
 
 const SEARCH_ENDPOINT = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
