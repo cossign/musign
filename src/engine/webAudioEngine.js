@@ -4,6 +4,14 @@ let pendingVideoId = null;
 let progressTimer = null;
 let activeCallbacks = {};
 let ignoreProgressUntil = 0;
+let isEngineSuspended = false;
+
+export function setWebEngineSuspended(suspended) {
+  isEngineSuspended = Boolean(suspended);
+  if (isEngineSuspended) {
+    webPause();
+  }
+}
 
 export function initWebYouTubeEngine(callbacks = {}) {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -46,7 +54,7 @@ export function initWebYouTubeEngine(callbacks = {}) {
       events: {
         onReady: () => {
           isPlayerReady = true;
-          if (pendingVideoId) {
+          if (pendingVideoId && !isEngineSuspended) {
             const vid = pendingVideoId;
             pendingVideoId = null;
             ytPlayer.loadVideoById(vid);
@@ -54,10 +62,12 @@ export function initWebYouTubeEngine(callbacks = {}) {
           }
         },
         onStateChange: (e) => {
+          if (isEngineSuspended) return;
           const dur = ytPlayer?.getDuration ? ytPlayer.getDuration() || 1 : 1;
           activeCallbacks.onStateChange?.(e.data, dur);
         },
         onError: (e) => {
+          if (isEngineSuspended) return;
           activeCallbacks.onError?.(e.data);
         },
       },
@@ -83,7 +93,7 @@ export function initWebYouTubeEngine(callbacks = {}) {
 
   if (progressTimer) clearInterval(progressTimer);
   progressTimer = setInterval(() => {
-    if (Date.now() < ignoreProgressUntil) return;
+    if (isEngineSuspended || Date.now() < ignoreProgressUntil) return;
     if (ytPlayer && isPlayerReady && typeof ytPlayer.getPlayerState === 'function') {
       if (ytPlayer.getPlayerState() === 1) {
         const cur = ytPlayer.getCurrentTime() || 0;
@@ -95,7 +105,7 @@ export function initWebYouTubeEngine(callbacks = {}) {
 }
 
 export function webLoadVideo(videoID) {
-  if (!videoID) return;
+  if (!videoID || isEngineSuspended) return;
   ignoreProgressUntil = 0;
   if (ytPlayer && isPlayerReady && typeof ytPlayer.loadVideoById === 'function') {
     ytPlayer.loadVideoById(videoID);
@@ -106,6 +116,7 @@ export function webLoadVideo(videoID) {
 }
 
 export function webPlay() {
+  if (isEngineSuspended) return;
   if (ytPlayer && isPlayerReady && typeof ytPlayer.playVideo === 'function') {
     ytPlayer.playVideo();
   }
@@ -118,7 +129,7 @@ export function webPause() {
 }
 
 export function webSeek(sec) {
-  if (typeof sec !== 'number' || !isFinite(sec)) return;
+  if (isEngineSuspended || typeof sec !== 'number' || !isFinite(sec)) return;
   const clamped = Math.max(0, sec);
   ignoreProgressUntil = Date.now() + 850;
   if (ytPlayer && isPlayerReady && typeof ytPlayer.seekTo === 'function') {

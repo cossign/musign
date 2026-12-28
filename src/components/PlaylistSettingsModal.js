@@ -25,6 +25,8 @@ export default function PlaylistSettingsModal({
   sortMode,
   autoLyricsSearch,
   onToggleAutoLyricsSearch,
+  engineMode = 'webview',
+  onChangeEngineMode,
   onChangeSortMode,
   onRenamePlaylist,
   onShuffleSavePlaylist,
@@ -102,6 +104,73 @@ export default function PlaylistSettingsModal({
             </View>
           ) : (
             <View>
+              {/* 재생 엔진 선택 (웹 전용, 상호 배타 토글) */}
+              {IS_WEB && onChangeEngineMode && (
+                <View style={{ marginBottom: 18 }}>
+                  <Text style={styles.sectionLabel}>재생 엔진 (하나만 활성화)</Text>
+                  <TouchableOpacity
+                    style={[
+                      styles.toggleCard,
+                      engineMode === 'webview' && styles.engineCardActive,
+                    ]}
+                    activeOpacity={0.8}
+                    onPress={() => onChangeEngineMode('webview')}
+                  >
+                    <View style={{ flex: 1, marginRight: 12 }}>
+                      <Text style={styles.toggleTitle}>Web View</Text>
+                      <Text style={styles.toggleDesc}>
+                        기존 숨김 플레이어 (가사 싱크 · 미니 플레이어 · 시크바)
+                      </Text>
+                    </View>
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.switchTrack,
+                        engineMode === 'webview' && styles.switchTrackOn,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.switchThumb,
+                          engineMode === 'webview' && styles.switchThumbOn,
+                        ]}
+                      />
+                    </View>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.toggleCard,
+                      { marginTop: 8 },
+                      engineMode === 'background' && styles.engineCardActive,
+                    ]}
+                    activeOpacity={0.8}
+                    onPress={() => onChangeEngineMode('background')}
+                  >
+                    <View style={{ flex: 1, marginRight: 12 }}>
+                      <Text style={styles.toggleTitle}>For background</Text>
+                      <Text style={styles.toggleDesc}>
+                        유튜브 embed + 내부 큐 직접 송출 (전체화면 → 홈 → PiP 닫기)
+                      </Text>
+                    </View>
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.switchTrack,
+                        engineMode === 'background' && styles.switchTrackOn,
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.switchThumb,
+                          engineMode === 'background' && styles.switchThumbOn,
+                        ]}
+                      />
+                    </View>
+                  </TouchableOpacity>
+                </View>
+              )}
+
               {/* 검색 편의 설정 */}
               <Text style={styles.sectionLabel}>검색 설정</Text>
               <TouchableOpacity
@@ -214,6 +283,11 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     paddingHorizontal: 14,
     paddingVertical: 12,
+  },
+  engineCardActive: {
+    borderWidth: 1,
+    borderColor: 'rgba(255, 45, 85, 0.55)',
+    backgroundColor: 'rgba(255, 45, 85, 0.08)',
   },
   toggleTitle: {
     color: '#FFFFFF',

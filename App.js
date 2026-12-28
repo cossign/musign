@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import AuthGate from './src/components/LoginGate';
+import BackgroundEmbedPlayer from './src/components/BackgroundEmbedPlayer';
 import {
   StyleSheet,
   Text,
@@ -55,6 +56,7 @@ import {
   webPlay,
   webPause,
   webSeek,
+  setWebEngineSuspended,
 } from './src/engine/webAudioEngine';
 import TrackRow from './src/components/TrackRow';
 import MarqueeText from './src/components/MarqueeText';
@@ -63,6 +65,39 @@ import PlaylistPickerModal from './src/components/PlaylistPickerModal';
 import PlaylistSettingsModal from './src/components/PlaylistSettingsModal';
 
 const IS_WEB = Platform.OS === 'web';
+const ENGINE_MODE_KEY = 'musign_engine_mode';
+const MAX_BG_QUEUE_IDS = 35;
+
+function readSavedEngineMode() {
+  if (!IS_WEB || typeof window === 'undefined') return 'webview';
+  try {
+    return window.localStorage.getItem(ENGINE_MODE_KEY) === 'background'
+      ? 'background'
+      : 'webview';
+  } catch {
+    return 'webview';
+  }
+}
+
+function saveEngineMode(mode) {
+  if (!IS_WEB || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ENGINE_MODE_KEY, mode);
+  } catch {}
+}
+
+function buildUpcomingIds(firstVideoId, tracks = []) {
+  const seen = new Set(firstVideoId ? [firstVideoId] : []);
+  const ids = [];
+  for (const t of tracks) {
+    const vid = t?.videoID;
+    if (!vid || seen.has(vid)) continue;
+    seen.add(vid);
+    ids.push(vid);
+    if (ids.length >= MAX_BG_QUEUE_IDS) break;
+  }
+  return ids;
+}
 const WebView = IS_WEB ? null : require('react-native-webview').WebView;
 const SILENCE_ASSET = require('./assets/silence.wav');
 const TARGET_AUTO_COUNT = 20;
@@ -101,6 +136,37 @@ function MainApp() {
   const [currentTrack, setCurrentTrack] = useState(null);
   const [manualQueue, setManualQueue] = useState([]);
   const [autoQueue, setAutoQueue] = useState([]);
+  const [engineMode, setEngineMode] = useState(() => readSavedEngineMode()); // 'webview' | 'background'
+  const engineModeRef = useRef(engineMode);
+  engineModeRef.current = engineMode;
+  const [bgSession, setBgSession] = useState(null);
+  const [bgQueueDirty, setBgQueueDirty] = useState(false);
+  const bgSessionSeqRef = useRef(0);
+  const bgQueueBaselineRef = useRef('');
+
+  const currentQueueSig = useMemo(
+    () =>
+      [...manualQueue, ...autoQueue]
+        .map((t) => t?.videoID)
+        .filter(Boolean)
+        .join(','),
+    [manualQueue, autoQueue]
+  );
+
+  useEffect(() => {
+    if (!IS_WEB) return;
+    setWebEngineSuspended(engineMode === 'background');
+  }, [engineMode]);
+
+  useEffect(() => {
+    if (engineMode !== 'background' || !bgSession) {
+      setBgQueueDirty(false);
+      return;
+    }
+    if (currentQueueSig !== bgQueueBaselineRef.current) {
+      setBgQueueDirty(true);
+    }
+  }, [engineMode, bgSession, currentQueueSig]);
 
   const [webViewUrl, setWebViewUrl] = useState(null);
   const [webViewKey, setWebViewKey] = useState(0);
@@ -413,6 +479,82 @@ function MainApp() {
     setIsPlaying(false);
   };
 
+  const openBackgroundSession = useCallback((track, upcomingTracks) => {
+    if (!track?.videoID) return;
+    const list = Array.isArray(upcomingTracks)
+      ? upcomingTracks
+      : [...manualQueueRef.current, ...autoQueueRef.current];
+    bgSessionSeqRef.current += 1;
+    bgQueueBaselineRef.current = list
+      .map((t) => t?.videoID)
+      .filter(Boolean)
+      .join(',');
+    setBgQueueDirty(false);
+    setBgSession({
+      sessionId: bgSessionSeqRef.current,
+      firstVideoId: track.videoID,
+      upcomingIds: buildUpcomingIds(track.videoID, list),
+    });
+  }, []);
+
+  const refreshBackgroundQueue = useCallback(() => {
+    if (!currentTrackRef.current?.videoID) return;
+    openBackgroundSession(currentTrackRef.current, [
+      ...manualQueueRef.current,
+      ...autoQueueRef.current,
+    ]);
+  }, [openBackgroundSession]);
+
+  const syncBackgroundTrackId = useCallback(
+    (videoId) => {
+      if (!videoId || currentTrackRef.current?.videoID === videoId) return;
+      const pool = [
+        ...manualQueueRef.current,
+        ...autoQueueRef.current,
+        ...recentlyPlayed,
+        ...savedTracks,
+      ];
+      const matched = pool.find((t) => t?.videoID === videoId);
+      if (matched) {
+        currentTrackRef.current = matched;
+        setCurrentTrack(matched);
+        addRecentlyPlayed(matched).then(setRecentlyPlayed);
+      }
+    },
+    [recentlyPlayed, savedTracks]
+  );
+
+  const handleChangeEngineMode = (nextMode) => {
+    if (nextMode !== 'webview' && nextMode !== 'background') return;
+    if (nextMode === engineModeRef.current) return;
+
+    saveEngineMode(nextMode);
+    engineModeRef.current = nextMode;
+    setEngineMode(nextMode);
+
+    if (nextMode === 'background') {
+      setWebEngineSuspended(true);
+      pausePlayback();
+      setWebViewUrl(null);
+      setIsFullPlayerOpen(false);
+      if (currentTrackRef.current?.videoID) {
+        openBackgroundSession(currentTrackRef.current, [
+          ...manualQueueRef.current,
+          ...autoQueueRef.current,
+        ]);
+      }
+      showToast('For background 엔진 켜짐');
+    } else {
+      setBgSession(null);
+      setBgQueueDirty(false);
+      setWebEngineSuspended(false);
+      if (currentTrackRef.current?.videoID) {
+        loadAndPlay(currentTrackRef.current);
+      }
+      showToast('Web View 엔진 켜짐');
+    }
+  };
+
   const clearTimers = () => {
     clearTimeout(spaFallbackTimerRef.current);
     clearTimeout(loadWatchdogRef.current);
@@ -639,7 +781,22 @@ function MainApp() {
 
     scheduleRefillAfterPlayback(track.videoID);
 
+    if (IS_WEB && engineModeRef.current === 'background') {
+      setWebEngineSuspended(true);
+      setIsLoadingAudio(false);
+      setIsAdPlaying(false);
+      setIsPlaying(false);
+      setPositionSec(0);
+      setDurationSec(1);
+      openBackgroundSession(track, [
+        ...manualQueueRef.current,
+        ...autoQueueRef.current,
+      ]);
+      return;
+    }
+
     if (IS_WEB) {
+      setWebEngineSuspended(false);
       setIsLoadingAudio(true);
       setIsAdPlaying(false);
       setIsPlaying(false);
@@ -1352,6 +1509,17 @@ function MainApp() {
             )}
           </View>
 
+          {IS_WEB && engineMode === 'background' && (
+            <BackgroundEmbedPlayer
+              session={bgSession}
+              queueDirty={bgQueueDirty}
+              hasTrack={Boolean(currentTrack)}
+              onSyncTrackId={syncBackgroundTrackId}
+              onRefreshQueue={refreshBackgroundQueue}
+              onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
+            />
+          )}
+
           {/* 탭 1: 검색 & 최근 들은 곡 */}
           {activeTab === 'search' && (
             <View style={styles.content}>
@@ -1640,7 +1808,7 @@ function MainApp() {
           ) : null}
 
           {/* 하단 플로팅 미니 플레이어 */}
-          {currentTrack && (
+          {currentTrack && !(IS_WEB && engineMode === 'background') && (
             <TouchableOpacity
               style={styles.miniPlayer}
               activeOpacity={0.92}
@@ -1802,6 +1970,8 @@ function MainApp() {
           activePlaylist={activePlaylist}
           sortMode={playlistSortMode}
           autoLyricsSearch={autoLyricsSearch}
+          engineMode={engineMode}
+          onChangeEngineMode={handleChangeEngineMode}
           onToggleAutoLyricsSearch={async () => {
             const next = !autoLyricsSearchRef.current;
             autoLyricsSearchRef.current = next;
