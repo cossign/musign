@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import AuthGate from './src/components/LoginGate';
-import BackgroundEmbedPlayer from './src/components/BackgroundEmbedPlayer';
+import BackgroundEmbedPlayer, { sendBgEmbedCommand } from './src/components/BackgroundEmbedPlayer';
 import {
   StyleSheet,
   Text,
@@ -140,6 +140,9 @@ function MainApp() {
   const engineModeRef = useRef(engineMode);
   engineModeRef.current = engineMode;
   const [bgSession, setBgSession] = useState(null);
+  const bgSessionRef = useRef(bgSession);
+  bgSessionRef.current = bgSession;
+  const [fullPlayerSubView, setFullPlayerSubView] = useState('player');
   const [bgQueueDirty, setBgQueueDirty] = useState(false);
   const bgSessionSeqRef = useRef(0);
   const bgQueueBaselineRef = useRef('');
@@ -368,6 +371,7 @@ function MainApp() {
 
     initWebYouTubeEngine({
       onStateChange: (state, duration) => {
+        if (engineModeRef.current === 'background') return;
         if (state === 1) {
           setIsLoadingAudio(false);
           setIsPlaying(true);
@@ -383,11 +387,13 @@ function MainApp() {
         }
       },
       onProgress: (cur, dur) => {
+        if (engineModeRef.current === 'background') return;
         if (Date.now() < seekLockUntilRef.current) return;
         setPositionSec(cur);
         if (dur > 1) setDurationSec(dur);
       },
       onError: (code) => {
+        if (engineModeRef.current === 'background') return;
         setIsLoadingAudio(false);
         setIsPlaying(false);
         if (code === 101 || code === 150 || code === 152) {
@@ -471,7 +477,11 @@ function MainApp() {
   const pausePlayback = () => {
     userPausedRef.current = true;
     if (IS_WEB) {
-      webPause();
+      if (engineModeRef.current === 'background') {
+        sendBgEmbedCommand('pauseVideo');
+      } else {
+        webPause();
+      }
     } else {
       webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('pause'); true;`);
       stopKeepAlive();
@@ -508,20 +518,121 @@ function MainApp() {
   const syncBackgroundTrackId = useCallback(
     (videoId) => {
       if (!videoId || currentTrackRef.current?.videoID === videoId) return;
-      const pool = [
-        ...manualQueueRef.current,
-        ...autoQueueRef.current,
-        ...recentlyPlayed,
-        ...savedTracks,
-      ];
-      const matched = pool.find((t) => t?.videoID === videoId);
+
+      const prevTrack = currentTrackRef.current;
+      const manualList = manualQueueRef.current;
+      const autoList = autoQueueRef.current;
+      const mIdx = manualList.findIndex((t) => t?.videoID === videoId);
+      const aIdx = mIdx < 0 ? autoList.findIndex((t) => t?.videoID === videoId) : -1;
+
+      let matched = null;
+
+      if (mIdx >= 0) {
+        matched = manualList[mIdx];
+        const passed = [
+          ...(prevTrack ? [prevTrack] : []),
+          ...manualList.slice(0, mIdx),
+        ];
+        if (passed.length > 0) {
+          playHistoryRef.current = [...playHistoryRef.current, ...passed].slice(-30);
+        }
+        const nextManual = manualList.slice(mIdx + 1);
+        manualQueueRef.current = nextManual;
+        setManualQueue(nextManual);
+
+        const baseArr = bgQueueBaselineRef.current
+          ? bgQueueBaselineRef.current.split(',')
+          : [];
+        const bIdx = baseArr.indexOf(videoId);
+        if (bIdx >= 0) {
+          bgQueueBaselineRef.current = baseArr.slice(bIdx + 1).join(',');
+        }
+        const nextSig = [...nextManual, ...autoList]
+          .map((t) => t?.videoID)
+          .filter(Boolean)
+          .join(',');
+        if (nextSig === bgQueueBaselineRef.current) setBgQueueDirty(false);
+      } else if (aIdx >= 0) {
+        matched = autoList[aIdx];
+        const passed = [
+          ...(prevTrack ? [prevTrack] : []),
+          ...manualList,
+          ...autoList.slice(0, aIdx),
+        ];
+        if (passed.length > 0) {
+          playHistoryRef.current = [...playHistoryRef.current, ...passed].slice(-30);
+        }
+        const nextAuto = autoList.slice(aIdx + 1);
+        manualQueueRef.current = [];
+        autoQueueRef.current = nextAuto;
+        setManualQueue([]);
+        setAutoQueue(nextAuto);
+
+        const baseArr = bgQueueBaselineRef.current
+          ? bgQueueBaselineRef.current.split(',')
+          : [];
+        const bIdx = baseArr.indexOf(videoId);
+        if (bIdx >= 0) {
+          bgQueueBaselineRef.current = baseArr.slice(bIdx + 1).join(',');
+        }
+        const nextSig = nextAuto
+          .map((t) => t?.videoID)
+          .filter(Boolean)
+          .join(',');
+        if (nextSig === bgQueueBaselineRef.current) setBgQueueDirty(false);
+      } else {
+        const pool = [...playHistoryRef.current, ...recentlyPlayed, ...savedTracks];
+        matched = pool.find((t) => t?.videoID === videoId) || null;
+      }
+
       if (matched) {
         currentTrackRef.current = matched;
         setCurrentTrack(matched);
+        setPositionSec(0);
         addRecentlyPlayed(matched).then(setRecentlyPlayed);
+        saveLastPlaybackState(
+          matched,
+          manualQueueRef.current,
+          autoQueueRef.current,
+          autoplayRef.current
+        );
       }
     },
     [recentlyPlayed, savedTracks]
+  );
+
+  const syncBackgroundPlaybackState = useCallback(
+    ({ playerState, currentTime, duration }) => {
+      if (engineModeRef.current !== 'background') return;
+      if (typeof playerState === 'number') {
+        if (playerState === 1) {
+          setIsPlaying(true);
+          setIsLoadingAudio(false);
+        } else if (playerState === 2 || playerState === 0 || playerState === -1) {
+          setIsPlaying(false);
+          setIsLoadingAudio(false);
+          if (playerState === 0 && sleepModeRef.current === 'endOfTrack') {
+            setSleepMode('off');
+            userPausedRef.current = true;
+            sendBgEmbedCommand('pauseVideo');
+          }
+        } else if (playerState === 3) {
+          setIsLoadingAudio(true);
+        }
+      }
+      if (
+        typeof currentTime === 'number' &&
+        isFinite(currentTime) &&
+        currentTime >= 0 &&
+        Date.now() >= seekLockUntilRef.current
+      ) {
+        setPositionSec(currentTime);
+      }
+      if (typeof duration === 'number' && isFinite(duration) && duration > 0) {
+        setDurationSec(duration);
+      }
+    },
+    []
   );
 
   const handleChangeEngineMode = (nextMode) => {
@@ -1011,6 +1122,13 @@ function MainApp() {
     if (repeatRef.current === 'one') {
       endedLockRef.current = false;
       if (IS_WEB) {
+        if (engineModeRef.current === 'background') {
+          sendBgEmbedCommand('seekTo', [0, true]);
+          sendBgEmbedCommand('playVideo');
+          setPositionSec(0);
+          setIsPlaying(true);
+          return;
+        }
         webSeek(0);
         webPlay();
         setPositionSec(0);
@@ -1041,6 +1159,23 @@ function MainApp() {
   const togglePlayPause = () => {
     if (IS_WEB) {
       if (!currentTrackRef.current) return;
+      if (engineModeRef.current === 'background') {
+        if (!bgSessionRef.current?.firstVideoId) {
+          openBackgroundSession(currentTrackRef.current, [
+            ...manualQueueRef.current,
+            ...autoQueueRef.current,
+          ]);
+          return;
+        }
+        if (isPlaying) {
+          pausePlayback();
+        } else {
+          userPausedRef.current = false;
+          sendBgEmbedCommand('playVideo');
+          setIsPlaying(true);
+        }
+        return;
+      }
       if (durationRef.current <= 1 && !isPlaying) {
         loadAndPlay(currentTrackRef.current, true);
         return;
@@ -1116,7 +1251,11 @@ function MainApp() {
     setPositionSec(clamped);
 
     if (IS_WEB) {
-      webSeek(clamped);
+      if (engineModeRef.current === 'background') {
+        sendBgEmbedCommand('seekTo', [clamped, true]);
+      } else {
+        webSeek(clamped);
+      }
     } else {
       webViewRef.current?.injectJavaScript(`window.__playerControl && window.__playerControl('seek', ${clamped}); true;`);
     }
@@ -1514,7 +1653,21 @@ function MainApp() {
               session={bgSession}
               queueDirty={bgQueueDirty}
               hasTrack={Boolean(currentTrack)}
+              activeSlotId={
+                isPlaylistSettingsOpen || Boolean(pickerTrack)
+                  ? null
+                  : isFullPlayerOpen
+                  ? fullPlayerSubView === 'player'
+                    ? 'musign-bg-slot-modal-player'
+                    : fullPlayerSubView === 'queue'
+                    ? 'musign-bg-slot-modal-queue'
+                    : null
+                  : 'musign-bg-slot-main'
+              }
+              elevated={isFullPlayerOpen && !isPlaylistSettingsOpen && !pickerTrack}
+              borderRadius={isFullPlayerOpen && fullPlayerSubView === 'player' ? 14 : 12}
               onSyncTrackId={syncBackgroundTrackId}
+              onSyncPlaybackState={syncBackgroundPlaybackState}
               onRefreshQueue={refreshBackgroundQueue}
               onOpenFullPlayer={() => setIsFullPlayerOpen(true)}
             />
@@ -1892,7 +2045,10 @@ function MainApp() {
 
         <FullPlayerModal
           visible={isFullPlayerOpen}
-          onClose={() => setIsFullPlayerOpen(false)}
+          onClose={() => {
+            setIsFullPlayerOpen(false);
+            setFullPlayerSubView('player');
+          }}
           currentTrack={currentTrack}
           isPlaying={isPlaying}
           isLoadingAudio={isLoadingAudio}
@@ -1946,9 +2102,17 @@ function MainApp() {
           onReloadEngine={() => {
             if (currentTrack) {
               loadAndPlay(currentTrack, true);
-              showToast('오디오를 다시 연결합니다');
+              showToast(
+                engineModeRef.current === 'background'
+                  ? '영상과 대기열을 다시 연결합니다'
+                  : '오디오를 다시 연결합니다'
+              );
             }
           }}
+          isBgMode={IS_WEB && engineMode === 'background' && Boolean(bgSession?.firstVideoId)}
+          bgQueueDirty={bgQueueDirty}
+          onRefreshBgQueue={refreshBackgroundQueue}
+          onSubViewChange={setFullPlayerSubView}
           onFillRelated={() => {
             autoplayRef.current = true;
             setIsAutoplay(true);

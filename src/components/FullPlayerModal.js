@@ -121,6 +121,10 @@ export default function FullPlayerModal({
   onAdjustSleepTimer,
   onReloadEngine,
   onFillRelated,
+  isBgMode = false,
+  bgQueueDirty = false,
+  onRefreshBgQueue,
+  onSubViewChange,
 }) {
   const [subView, setSubView] = useState('player'); // 'player' | 'lyrics' | 'queue' | 'sleep'
   const [lyricsState, setLyricsState] = useState({
@@ -336,6 +340,10 @@ export default function FullPlayerModal({
       setShowLyricsPicker(false);
     }
   }, [visible]);
+
+  useEffect(() => {
+    onSubViewChange?.(subView);
+  }, [subView, onSubViewChange]);
 
   // 가사 + 곡별 저장된 싱크 오프셋 로드
   useEffect(() => {
@@ -772,10 +780,26 @@ export default function FullPlayerModal({
             <View style={styles.subContainer}>
               <View style={styles.subHeader}>
                 <Text style={styles.subTitle}>재생 대기열</Text>
-                <TouchableOpacity onPress={() => setSubView('player')}>
-                  <Text style={styles.doneText}>완료</Text>
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  {IS_WEB && isBgMode && bgQueueDirty && onRefreshBgQueue && (
+                    <TouchableOpacity style={styles.bgQueueSyncPill} onPress={onRefreshBgQueue}>
+                      <Text style={styles.bgQueueSyncPillText}>대기열 반영</Text>
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity onPress={() => setSubView('player')}>
+                    <Text style={styles.doneText}>완료</Text>
+                  </TouchableOpacity>
+                </View>
               </View>
+
+              {IS_WEB && isBgMode && (
+                <View style={styles.bgVideoSlotQueue}>
+                  <div
+                    id="musign-bg-slot-modal-queue"
+                    style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
+                  />
+                </View>
+              )}
 
               <ScrollView
                 showsVerticalScrollIndicator={false}
@@ -1041,11 +1065,20 @@ export default function FullPlayerModal({
             /* 메인 플레이어 뷰 */
             <View style={styles.playerBody}>
               <View style={styles.artStage}>
-                <Animated.View style={[styles.artworkShadow, { transform: [{ scale: artScale }] }]}>
-                  <View style={styles.artworkFrame}>
-                    <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.artworkImage} />
+                {IS_WEB && isBgMode ? (
+                  <View style={styles.bgVideoSlotPlayer}>
+                    <div
+                      id="musign-bg-slot-modal-player"
+                      style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }}
+                    />
                   </View>
-                </Animated.View>
+                ) : (
+                  <Animated.View style={[styles.artworkShadow, { transform: [{ scale: artScale }] }]}>
+                    <View style={styles.artworkFrame}>
+                      <Image source={{ uri: currentTrack.thumbnailURL }} style={styles.artworkImage} />
+                    </View>
+                  </Animated.View>
+                )}
               </View>
 
               <View style={styles.metaRow}>
@@ -1224,6 +1257,38 @@ const styles = StyleSheet.create({
   playerBody: {
     flex: 1,
     justifyContent: 'space-between',
+  },
+  bgVideoSlotPlayer: {
+    position: 'relative',
+    width: '100%',
+    aspectRatio: 16 / 9,
+    borderRadius: 14,
+    overflow: 'hidden',
+    backgroundColor: '#000',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+  },
+  bgVideoSlotQueue: {
+    position: 'relative',
+    width: '100%',
+    aspectRatio: 16 / 9,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: '#000',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    marginBottom: 12,
+  },
+  bgQueueSyncPill: {
+    backgroundColor: '#FF2D55',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+  },
+  bgQueueSyncPillText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
   },
   artStage: {
     flex: 1,
