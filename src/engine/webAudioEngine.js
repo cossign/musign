@@ -4,18 +4,34 @@ let pendingVideoId = null;
 let progressTimer = null;
 let activeCallbacks = {};
 let ignoreProgressUntil = 0;
-let isEngineSuspended = false;
+let isEngineSuspended =
+  typeof window !== 'undefined' &&
+  (() => {
+    try {
+      return window.localStorage.getItem('musign_engine_mode') === 'background';
+    } catch {
+      return false;
+    }
+  })();
 
 export function setWebEngineSuspended(suspended) {
   isEngineSuspended = Boolean(suspended);
   if (isEngineSuspended) {
-    webPause();
+    destroyWebYouTubeEngine();
+  } else if (
+    typeof window !== 'undefined' &&
+    !ytPlayer &&
+    activeCallbacks &&
+    Object.keys(activeCallbacks).length > 0
+  ) {
+    initWebYouTubeEngine(activeCallbacks);
   }
 }
 
 export function initWebYouTubeEngine(callbacks = {}) {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   activeCallbacks = callbacks;
+  if (isEngineSuspended) return;
 
   if (!document.getElementById('musign-web-yt-host')) {
     const host = document.createElement('div');
@@ -39,7 +55,7 @@ export function initWebYouTubeEngine(callbacks = {}) {
   }
 
   const mountPlayer = () => {
-    if (ytPlayer || !window.YT || !window.YT.Player) return;
+    if (isEngineSuspended || ytPlayer || !window.YT || !window.YT.Player) return;
 
     ytPlayer = new window.YT.Player('musign-web-yt-player', {
       width: '240',
@@ -146,6 +162,12 @@ export function destroyWebYouTubeEngine() {
     try {
       ytPlayer.destroy();
     } catch {}
+  }
+  if (typeof document !== 'undefined') {
+    const host = document.getElementById('musign-web-yt-host');
+    if (host && host.parentNode) {
+      host.parentNode.removeChild(host);
+    }
   }
   ytPlayer = null;
   isPlayerReady = false;
